@@ -94,6 +94,8 @@ class ProxyServer private constructor(
             return
         }
 
+        ProxyResourceManager.cleanupOrphanedTempFiles()
+
         val threadId = AtomicInteger(1)
         acceptExecutor = ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -102,18 +104,20 @@ class ProxyServer private constructor(
             Thread(r, "proxy-accept").apply { isDaemon = true }
         }
 
+        val scalingQueue = ScalingQueue(queueCapacity)
         connectionExecutor = ThreadPoolExecutor(
             coreWorkers,
             maxWorkers,
             KEEP_ALIVE_SECONDS,
             TimeUnit.SECONDS,
-            LinkedBlockingQueue(queueCapacity),
+            scalingQueue,
             { r ->
                 Thread(r, "proxy-conn-${threadId.getAndIncrement()}").apply { isDaemon = true }
             },
-            OverloadRejectionHandler()
+            OverloadRejectionHandler(activeSockets)
         ).apply {
             allowCoreThreadTimeOut(true)
+            scalingQueue.executor = this
         }
 
         acceptExecutor?.execute { acceptLoop() }
@@ -143,7 +147,7 @@ class ProxyServer private constructor(
         // 1B. Release any paused requests in InterceptManager so waiting worker threads unblock
         InterceptManager.getInstance().releaseAll("proxy_stopped")
 
-        // 2. Close all active client sockets so blocked threads unblock immediately
+        // 2. Close all active client & upstream sockets so blocked threads unblock immediately
         val openSockets = activeSockets.toList()
         for (socket in openSockets) {
             try {
@@ -152,6 +156,7 @@ class ProxyServer private constructor(
             }
         }
         activeSockets.clear()
+        ProxyResourceManager.closeAllUpstreamSockets()
 
         // 3. Shut down executors
         acceptExecutor?.shutdown()
@@ -163,12 +168,15 @@ class ProxyServer private constructor(
 
         connectionExecutor?.shutdownNow()
         try {
-            connectionExecutor?.awaitTermination(1, TimeUnit.SECONDS)
+            connectionExecutor?.awaitTermination(2, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
         }
 
         acceptExecutor = null
         connectionExecutor = null
+
+        // 4. Clean up any orphaned temp spool files left behind by cancelled/aborted workers
+        ProxyResourceManager.cleanupOrphanedTempFiles()
 
         Log.i(TAG, "Proxy server stopped")
     }
@@ -203,6 +211,15 @@ class ProxyServer private constructor(
                         TAG,
                         "Accepted connection from ${clientSocket.inetAddress.hostAddress}:${clientSocket.port}"
                     )
+                    val exec = connectionExecutor
+                    if (exec == null || !isRunning.get()) {
+                        try {
+                            clientSocket.close()
+                        } catch (_: IOException) {
+                        }
+                        continue
+                    }
+
                     activeSockets.add(clientSocket)
 
                     val task = ConnectionTask(clientSocket) {
@@ -213,7 +230,16 @@ class ProxyServer private constructor(
                         }
                     }
 
-                    connectionExecutor?.execute(task)
+                    try {
+                        exec.execute(task)
+                    } catch (t: Throwable) {
+                        activeSockets.remove(clientSocket)
+                        try {
+                            clientSocket.close()
+                        } catch (_: IOException) {
+                        }
+                        throw t
+                    }
                 } catch (e: IOException) {
                     if (isRunning.get()) {
                         Log.e(TAG, "Error accepting connection", e)
@@ -260,12 +286,40 @@ class ProxyServer private constructor(
     }
 
     /**
+     * Queue that scales worker threads up to [ThreadPoolExecutor.getMaximumPoolSize]
+     * before buffering excess requests in the bounded queue, preventing new connections
+     * from stalling behind idle keep-alive workers.
+     */
+    private class ScalingQueue(capacity: Int) : LinkedBlockingQueue<Runnable>(capacity) {
+        @Volatile
+        var executor: ThreadPoolExecutor? = null
+
+        override fun offer(r: Runnable): Boolean {
+            val exec = executor ?: return super.offer(r)
+            if (exec.poolSize < exec.maximumPoolSize && exec.activeCount >= exec.poolSize) {
+                return false
+            }
+            return super.offer(r)
+        }
+
+        fun forceOffer(r: Runnable): Boolean = super.offer(r)
+    }
+
+    /**
      * Handles rejected tasks when the connection pool and queue are saturated.
      * Writes an explicit HTTP 503 response and closes the socket immediately.
      * Does NOT block the accept loop and does NOT silently discard the connection.
      */
-    class OverloadRejectionHandler : RejectedExecutionHandler {
+    class OverloadRejectionHandler(
+        private val activeSockets: MutableSet<Socket>? = null
+    ) : RejectedExecutionHandler {
         override fun rejectedExecution(r: Runnable?, executor: ThreadPoolExecutor?) {
+            if (executor != null && !executor.isShutdown && r != null) {
+                val q = executor.queue
+                if (q is ScalingQueue && q.forceOffer(r)) {
+                    return
+                }
+            }
             Log.w(TAG, "Proxy overloaded — rejecting connection with 503")
             if (r is ConnectionTask) {
                 val socket = r.clientSocket
@@ -286,6 +340,7 @@ class ProxyServer private constructor(
                 } catch (e: Exception) {
                     Log.d(TAG, "Error sending 503 to rejected client: ${e.message}")
                 } finally {
+                    activeSockets?.remove(socket)
                     try {
                         socket.close()
                     } catch (_: IOException) {

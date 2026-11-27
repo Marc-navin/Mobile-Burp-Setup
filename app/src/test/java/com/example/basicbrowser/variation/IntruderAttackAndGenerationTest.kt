@@ -10,6 +10,7 @@ import com.example.basicbrowser.variation.model.VariationResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -646,6 +647,172 @@ class IntruderAttackAndGenerationTest {
         assertTrue(receivedRequests[1].contains("GET /cb?u=user1&p=pwdB HTTP/1.1"))
         assertTrue(receivedRequests[2].contains("GET /cb?u=user2&p=pwdA HTTP/1.1"))
         assertTrue(receivedRequests[3].contains("GET /cb?u=user2&p=pwdB HTTP/1.1"))
+    }
+
+    @Test
+    fun testRelativeRawTemplate_allAttackTypes_preservesTemplateAndRecomputesContentLength() {
+        data class CapturedWireRequest(
+            val requestLine: String,
+            val headers: Map<String, String>,
+            val body: String
+        )
+
+        val attackTypesToVerify = listOf(
+            AttackType.SNIPER,
+            AttackType.BATTERING_RAM,
+            AttackType.PITCHFORK,
+            AttackType.CLUSTER_BOMB
+        )
+
+        for (attackType in attackTypesToVerify) {
+            val server = ServerSocket(0)
+            val port = server.localPort
+            val capturedWire = Collections.synchronizedList(ArrayList<CapturedWireRequest>())
+
+            val rawTemplate = "POST /login HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$port\r\n" +
+                "Cookie: session=base_sess\r\n" +
+                "Content-Type: application/x-www-form-urlencoded\r\n" +
+                "Content-Length: 999\r\n\r\n" +
+                "user=§alice§&pass=§secret§"
+
+            // Intentionally different baseRequest to prove rawTemplate does not fall back to baseRequest
+            val staleBaseRequest = HttpRequestData(
+                method = "GET",
+                url = "http://127.0.0.1:$port/stale?x=§a§&y=§b§",
+                headers = listOf("Host: 127.0.0.1:$port"),
+                body = null
+            )
+
+            val expectedRequests = when (attackType) {
+                AttackType.SNIPER -> 4 // 2 positions * 2 payloads
+                AttackType.BATTERING_RAM -> 2
+                AttackType.PITCHFORK -> 2
+                AttackType.CLUSTER_BOMB -> 4
+            }
+
+            val serverThread = Thread {
+                for (i in 0 until expectedRequests) {
+                    val client = server.accept()
+                    val input = client.getInputStream()
+                    val headerLines = ArrayList<String>()
+                    val sb = StringBuilder()
+                    var prev = -1
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) break
+                        if (b == '\n'.code) {
+                            val line = sb.toString().trimEnd('\r')
+                            sb.setLength(0)
+                            if (line.isEmpty()) break
+                            headerLines.add(line)
+                        } else {
+                            sb.append(b.toChar())
+                        }
+                        prev = b
+                    }
+                    val reqLine = headerLines.firstOrNull() ?: ""
+                    val headerMap = headerLines.drop(1).associate { line ->
+                        line.substringBefore(":").trim().lowercase() to line.substringAfter(":").trim()
+                    }
+                    val cl = headerMap["content-length"]?.toIntOrNull() ?: 0
+                    val bodyBytes = ByteArray(cl)
+                    var readTotal = 0
+                    while (readTotal < cl) {
+                        val n = input.read(bodyBytes, readTotal, cl - readTotal)
+                        if (n == -1) break
+                        readTotal += n
+                    }
+                    capturedWire.add(
+                        CapturedWireRequest(
+                            requestLine = reqLine,
+                            headers = headerMap,
+                            body = String(bodyBytes, 0, readTotal, StandardCharsets.UTF_8)
+                        )
+                    )
+
+                    val writer = OutputStreamWriter(client.getOutputStream())
+                    writer.write("HTTP/1.1 302 Found\r\nLocation: /home\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    writer.flush()
+                    client.close()
+                }
+                server.close()
+            }
+            serverThread.start()
+
+            val config = VariationConfig(
+                baseRequest = staleBaseRequest,
+                attackType = attackType,
+                sniperPayloads = listOf("u1", "u2"),
+                batteringRamPayloads = listOf("same1", "same2"),
+                pitchforkPayloads = mapOf(
+                    "pos_0" to listOf("pfUser1", "pfUser2"),
+                    "pos_1" to listOf("pfPass1", "pfPass2")
+                ),
+                clusterBombPayloads = mapOf(
+                    "pos_0" to listOf("cbU1", "cbU2"),
+                    "pos_1" to listOf("cbP1", "cbP2")
+                ),
+                delayMs = 0L,
+                rawTemplate = rawTemplate
+            )
+            val target = config.validate()
+            assertEquals(expectedRequests, target.plannedRequestCount)
+
+            val engine = VariationEngine()
+            val results = Collections.synchronizedList(ArrayList<VariationResult>())
+            val latch = CountDownLatch(1)
+            engine.runJob(
+                config = config,
+                target = target,
+                onProgress = { res, _, _, _ -> results.add(res) },
+                onFinished = { _, _, _, _ -> latch.countDown() }
+            )
+
+            assertTrue("$attackType job should finish", latch.await(5, TimeUnit.SECONDS))
+            assertEquals(expectedRequests, results.size)
+            assertEquals(expectedRequests, capturedWire.size)
+
+            capturedWire.forEach { wire ->
+                assertEquals("POST /login HTTP/1.1", wire.requestLine)
+                assertEquals("session=base_sess", wire.headers["cookie"])
+                assertEquals("application/x-www-form-urlencoded", wire.headers["content-type"])
+                assertEquals(wire.body.toByteArray(StandardCharsets.UTF_8).size.toString(), wire.headers["content-length"])
+            }
+
+            when (attackType) {
+                AttackType.SNIPER -> {
+                    assertEquals(
+                        listOf("user=u1&pass=secret", "user=u2&pass=secret", "user=alice&pass=u1", "user=alice&pass=u2"),
+                        capturedWire.map { it.body }
+                    )
+                }
+                AttackType.BATTERING_RAM -> {
+                    assertEquals(
+                        listOf("user=same1&pass=same1", "user=same2&pass=same2"),
+                        capturedWire.map { it.body }
+                    )
+                }
+                AttackType.PITCHFORK -> {
+                    assertEquals(
+                        listOf("user=pfUser1&pass=pfPass1", "user=pfUser2&pass=pfPass2"),
+                        capturedWire.map { it.body }
+                    )
+                }
+                AttackType.CLUSTER_BOMB -> {
+                    assertEquals(
+                        listOf("user=cbU1&pass=cbP1", "user=cbU1&pass=cbP2", "user=cbU2&pass=cbP1", "user=cbU2&pass=cbP2"),
+                        capturedWire.map { it.body }
+                    )
+                }
+            }
+
+            results.forEach { res ->
+                assertEquals(302, res.statusCode)
+                assertEquals("/home", res.location)
+                assertNull(res.errorMessage)
+            }
+        }
     }
 }
 

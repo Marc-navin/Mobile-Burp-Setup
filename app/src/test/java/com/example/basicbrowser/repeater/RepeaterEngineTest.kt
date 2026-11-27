@@ -3,19 +3,24 @@ package com.example.basicbrowser.repeater
 import com.example.basicbrowser.proxy.intercept.HttpRequestData
 import com.example.basicbrowser.proxy.intercept.InterceptManager
 import com.example.basicbrowser.repeater.engine.RepeaterEngine
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.zip.DeflaterOutputStream
+import java.util.zip.GZIPOutputStream
 import javax.net.ssl.SSLParameters
 
 class RepeaterEngineTest {
@@ -320,5 +325,280 @@ class RepeaterEngineTest {
         assertEquals(0, interceptManager.pausedRequests.value.size) // Intercept queue unaffected
 
         interceptManager.setEnabled(false)
+    }
+
+    // ------------------------------------------------------------------ //
+    //  Content-Encoding Decoding & Binary Payload Tests
+    // ------------------------------------------------------------------ //
+
+    private fun gzipBytes(plain: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(plain) }
+        return out.toByteArray()
+    }
+
+    private fun deflateBytes(plain: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        DeflaterOutputStream(out).use { it.write(plain) }
+        return out.toByteArray()
+    }
+
+    private fun brotliUncompressed(bytes: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        if (bytes.isEmpty()) {
+            out.write(0x06)
+            return out.toByteArray()
+        }
+        val mlenMinus1 = bytes.size - 1
+        require(mlenMinus1 in 0..65535)
+        out.write((mlenMinus1 and 0x0F) shl 4)
+        out.write((mlenMinus1 ushr 4) and 0xFF)
+        out.write(((mlenMinus1 ushr 12) and 0x0F) or 0x10)
+        out.write(bytes)
+        out.write(0x03)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun testExecute_gzipCompressedJsonResponse_decodesCleanlyAndNotFlaggedBinary() {
+        val plaintext = """{"status":"ok","html":"<html><body>Hello Repeater Gzip</body></html>"}"""
+        val gzipped = gzipBytes(plaintext.toByteArray(StandardCharsets.UTF_8))
+        val server = ServerSocket(0)
+        val port = server.localPort
+        var sawConnectionClose = false
+
+        val thread = Thread {
+            val client = server.accept()
+            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                if (line.equals("Connection: close", ignoreCase = true)) {
+                    sawConnectionClose = true
+                }
+            }
+            val out = client.getOutputStream()
+            val headers = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
+                "Content-Encoding: gzip\r\n" +
+                "Content-Length: ${gzipped.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(headers.toByteArray(StandardCharsets.US_ASCII))
+            out.write(gzipped)
+            out.flush()
+            client.close()
+            server.close()
+        }
+        thread.start()
+
+        val resp = engine.execute(
+            HttpRequestData(
+                method = "GET",
+                url = "http://127.0.0.1:$port/api/data",
+                headers = listOf("Accept-Encoding: gzip, deflate, br", "Connection: keep-alive")
+            )
+        )
+
+        assertTrue("Repeater must enforce Connection: close on single-shot requests", sawConnectionClose)
+        assertEquals(200, resp.statusCode)
+        assertFalse("Decoded gzip text must not be flagged binary", resp.isBinary)
+        assertTrue(resp.isBodyDecoded)
+        assertEquals("gzip", resp.contentEncoding)
+        assertNull(resp.decodingError)
+        assertEquals(plaintext, String(resp.body!!, StandardCharsets.UTF_8))
+        assertEquals(gzipped.size.toLong(), resp.responseSizeBytes)
+    }
+
+    @Test
+    fun testExecute_chunkedGzipResponse_takesPrecedenceOverContentLengthAndDecodes() {
+        val plaintext = "<html><body><h1>Chunked Gzip Works</h1></body></html>"
+        val gzipped = gzipBytes(plaintext.toByteArray(StandardCharsets.UTF_8))
+        val split = gzipped.size / 2
+        val part1 = gzipped.copyOfRange(0, split)
+        val part2 = gzipped.copyOfRange(split, gzipped.size)
+
+        val wireOut = ByteArrayOutputStream()
+        wireOut.write("${Integer.toHexString(part1.size)}\r\n".toByteArray(StandardCharsets.US_ASCII))
+        wireOut.write(part1)
+        wireOut.write("\r\n${Integer.toHexString(part2.size)}\r\n".toByteArray(StandardCharsets.US_ASCII))
+        wireOut.write(part2)
+        wireOut.write("\r\n0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+        val chunkedPayload = wireOut.toByteArray()
+
+        val server = ServerSocket(0)
+        val port = server.localPort
+
+        val thread = Thread {
+            val client = server.accept()
+            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+            val out = client.getOutputStream()
+            // Include conflicting Content-Length to verify Transfer-Encoding: chunked precedence (RFC 9112 §6.3)
+            val headers = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: text/html\r\n" +
+                "Content-Encoding: gzip\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Content-Length: 5\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(headers.toByteArray(StandardCharsets.US_ASCII))
+            out.write(chunkedPayload)
+            out.flush()
+            client.close()
+            server.close()
+        }
+        thread.start()
+
+        val resp = engine.execute(HttpRequestData(method = "GET", url = "http://127.0.0.1:$port/chunked-gz", headers = emptyList()))
+
+        assertEquals(200, resp.statusCode)
+        assertFalse(resp.isBinary)
+        assertTrue(resp.isBodyDecoded)
+        assertEquals("gzip", resp.contentEncoding)
+        assertNull(resp.decodingError)
+        assertEquals(plaintext, String(resp.body!!, StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun testExecute_deflateAndBrotliResponses_decodeCleanly() {
+        // 1. Deflate
+        val deflatePlain = "Deflate response body for Repeater"
+        val deflated = deflateBytes(deflatePlain.toByteArray(StandardCharsets.UTF_8))
+
+        val serverDeflate = ServerSocket(0)
+        val portDeflate = serverDeflate.localPort
+        Thread {
+            val client = serverDeflate.accept()
+            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+            val out = client.getOutputStream()
+            out.write(
+                ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: deflate\r\n" +
+                    "Content-Length: ${deflated.size}\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
+            )
+            out.write(deflated)
+            out.flush()
+            client.close()
+            serverDeflate.close()
+        }.start()
+
+        val deflateResp = engine.execute(HttpRequestData(method = "GET", url = "http://127.0.0.1:$portDeflate/deflate", headers = emptyList()))
+        assertEquals(200, deflateResp.statusCode)
+        assertFalse(deflateResp.isBinary)
+        assertTrue(deflateResp.isBodyDecoded)
+        assertEquals("deflate", deflateResp.contentEncoding)
+        assertNull(deflateResp.decodingError)
+        assertEquals(deflatePlain, String(deflateResp.body!!, StandardCharsets.UTF_8))
+
+        // 2. Brotli
+        val brPlain = "Brotli response body for Repeater!"
+        val brotli = brotliUncompressed(brPlain.toByteArray(StandardCharsets.UTF_8))
+
+        val serverBr = ServerSocket(0)
+        val portBr = serverBr.localPort
+        Thread {
+            val client = serverBr.accept()
+            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+            val out = client.getOutputStream()
+            out.write(
+                ("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: br\r\n" +
+                    "Content-Length: ${brotli.size}\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
+            )
+            out.write(brotli)
+            out.flush()
+            client.close()
+            serverBr.close()
+        }.start()
+
+        val brResp = engine.execute(HttpRequestData(method = "GET", url = "http://127.0.0.1:$portBr/br", headers = emptyList()))
+        assertEquals(200, brResp.statusCode)
+        assertFalse(brResp.isBinary)
+        assertTrue(brResp.isBodyDecoded)
+        assertEquals("br", brResp.contentEncoding)
+        assertNull(brResp.decodingError)
+        assertEquals(brPlain, String(brResp.body!!, StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun testExecute_corruptGzipResponse_doesNotCrashAndPreservesRawBytes() {
+        val corruptBytes = byteArrayOf(0x1F.toByte(), 0x8B.toByte(), 0x08, 0x00, 0x01, 0x02, 0x03, 0x04)
+        val server = ServerSocket(0)
+        val port = server.localPort
+
+        Thread {
+            val client = server.accept()
+            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+            val out = client.getOutputStream()
+            out.write(
+                ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\n" +
+                    "Content-Length: ${corruptBytes.size}\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
+            )
+            out.write(corruptBytes)
+            out.flush()
+            client.close()
+            server.close()
+        }.start()
+
+        val resp = engine.execute(HttpRequestData(method = "GET", url = "http://127.0.0.1:$port/corrupt", headers = emptyList()))
+
+        assertEquals(200, resp.statusCode)
+        assertFalse(resp.isBodyDecoded)
+        assertEquals("gzip", resp.contentEncoding)
+        assertNotNull("Corrupt gzip should populate decodingError", resp.decodingError)
+        assertArrayEquals("Raw compressed bytes must be preserved on decode failure", corruptBytes, resp.body)
+        assertTrue("Corrupt gzip magic bytes should be safely classified as binary", resp.isBinary)
+    }
+
+    @Test
+    fun testExecute_genuineBinaryPngPayload_flagsBinaryAndPreservesBytes() {
+        val pngBytes = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52
+        )
+        val server = ServerSocket(0)
+        val port = server.localPort
+
+        Thread {
+            val client = server.accept()
+            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+            val out = client.getOutputStream()
+            out.write(
+                ("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n" +
+                    "Content-Length: ${pngBytes.size}\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
+            )
+            out.write(pngBytes)
+            out.flush()
+            client.close()
+            server.close()
+        }.start()
+
+        val resp = engine.execute(HttpRequestData(method = "GET", url = "http://127.0.0.1:$port/icon.png", headers = emptyList()))
+
+        assertEquals(200, resp.statusCode)
+        assertTrue(resp.isBinary)
+        assertFalse(resp.isBodyDecoded)
+        assertNull(resp.contentEncoding)
+        assertNull(resp.decodingError)
+        assertNotNull(resp.body)
+        assertArrayEquals(pngBytes, resp.body)
+        assertTrue(resp.binarySummary.contains("image/png"))
+        assertTrue(resp.binarySummary.contains("${pngBytes.size} bytes"))
     }
 }

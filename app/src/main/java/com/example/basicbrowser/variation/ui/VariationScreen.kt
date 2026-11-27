@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import com.example.basicbrowser.proxy.intercept.HttpRequestData
 import com.example.basicbrowser.variation.data.VariationRepository
 import com.example.basicbrowser.variation.engine.IntruderRequestGenerator
@@ -128,8 +129,8 @@ fun VariationScreen(
         }
     }
 
-    val detectedInsertionPoints = remember(currentRequest) {
-        IntruderRequestGenerator.parseInsertionPoints(currentRequest)
+    val detectedInsertionPoints = remember(currentRequest, rawHttpValue.text) {
+        IntruderRequestGenerator.extractInsertionPoints(currentRequest, rawHttpValue.text)
     }
 
     // Parse payload lists
@@ -218,9 +219,14 @@ fun VariationScreen(
                         rawHttpValue = rawHttpValue,
                         onRawHttpValueChange = { rawHttpValue = it },
                         targetScheme = targetScheme,
-                        onTargetSchemeChange = {
-                            targetScheme = it
-                            repository.setTargetMetadata(it, targetPortText.toIntOrNull() ?: if (it == "https") 443 else 80)
+                        onTargetSchemeChange = { newScheme ->
+                            val oldDefault = if (targetScheme.equals("https", ignoreCase = true)) 443 else 80
+                            val newDefault = if (newScheme.equals("https", ignoreCase = true)) 443 else 80
+                            val currentPort = targetPortText.toIntOrNull()
+                            val nextPort = if (currentPort == null || currentPort == oldDefault) newDefault else currentPort
+                            targetScheme = newScheme
+                            targetPortText = nextPort.toString()
+                            repository.setTargetMetadata(newScheme, nextPort)
                         },
                         targetPortText = targetPortText,
                         onTargetPortTextChange = {
@@ -1033,6 +1039,15 @@ private fun ResultRow(
         Text(text = "${item.index}", modifier = Modifier.width(36.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Column(modifier = Modifier.weight(1f)) {
             Text(text = item.displayPayload, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+            if (!item.location.isNullOrBlank()) {
+                Text(
+                    text = "-> ${item.location}",
+                    color = Color(0xFF1565C0),
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             if (item.displayErrorMessage != null) {
                 Text(text = item.displayErrorMessage ?: "", color = MaterialTheme.colorScheme.error, fontSize = 10.sp)
             }
@@ -1178,6 +1193,33 @@ private fun ResultDetailDialog(
                     }
                 }
 
+                if (!result.statusLine.isNullOrBlank()) {
+                    Text(
+                        text = result.statusLine,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (!result.location.isNullOrBlank()) {
+                    Surface(
+                        color = Color(0xFF1565C0).copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("REDIRECT LOCATION", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF1565C0))
+                            Text(
+                                text = result.location,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFF1565C0)
+                            )
+                        }
+                    }
+                }
+
                 // Position to Payload Breakdown
                 Text("Position-to-Payload Mapping", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 if (result.attackType == AttackType.BATTERING_RAM) {
@@ -1235,6 +1277,31 @@ private fun ResultDetailDialog(
                         ) {
                             Text("Payload:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             Text(result.payload, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
+
+                if (result.responseHeaders.isNotEmpty()) {
+                    Text("Response Headers", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Surface(
+                        color = Color(0xFF1E1E1E),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(8.dp)
+                        ) {
+                            Text(
+                                text = result.responseHeaders.joinToString("\n"),
+                                color = Color(0xFFD4D4D4),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
                         }
                     }
                 }

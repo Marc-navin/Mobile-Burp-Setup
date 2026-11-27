@@ -6,6 +6,11 @@ import android.os.Bundle
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.ValueCallback
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.example.basicbrowser.util.FileChooserHelper
 import com.example.basicbrowser.proxy.tls.DevCaSslErrorHandler
 import android.net.http.SslError
 import android.webkit.SslErrorHandler
@@ -108,6 +113,7 @@ class MainActivity : ComponentActivity() {
     private val proxyServer = ProxyServer.getInstance()
 
     private val externalUrl = mutableStateOf<String?>(null)
+    private val isProxyReady = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -147,7 +153,10 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    AppScreen(externalUrl = externalUrl.value)
+                    AppScreen(
+                        externalUrl = externalUrl.value,
+                        isProxyReady = isProxyReady.value
+                    )
                 }
             }
         }
@@ -184,6 +193,7 @@ class MainActivity : ComponentActivity() {
     private fun configureWebViewProxy() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             Log.e("MainActivity", "PROXY_OVERRIDE feature not supported on this device")
+            isProxyReady.value = true
             return
         }
 
@@ -194,7 +204,10 @@ class MainActivity : ComponentActivity() {
         ProxyController.getInstance().setProxyOverride(
             proxyConfig,
             { it.run() },  // executor — run on calling thread
-            { Log.i("MainActivity", "WebView proxy configured: ALL traffic (HTTP + HTTPS) → 127.0.0.1:8080") }
+            {
+                isProxyReady.value = true
+                Log.i("MainActivity", "WebView proxy configured: ALL traffic (HTTP + HTTPS) → 127.0.0.1:8080")
+            }
         )
     }
 }
@@ -235,13 +248,18 @@ private fun isSettingsActive(current: Screen, previous: Screen?): Boolean {
 }
 
 @Composable
-fun AppScreen(externalUrl: String? = null) {
+fun AppScreen(
+    externalUrl: String? = null,
+    isProxyReady: Boolean = true
+) {
     var currentScreen by remember { mutableStateOf<Screen>(Screen.Browser) }
     var previousScreen by remember { mutableStateOf<Screen?>(null) }
     var targetBrowserUrl by remember { mutableStateOf<String?>(externalUrl) }
 
     val interceptManager = remember { InterceptManager.getInstance() }
     val pausedRequests by interceptManager.pausedRequests.collectAsState()
+    val pausedResponses by interceptManager.pausedResponses.collectAsState()
+    val totalPaused = pausedRequests.size + pausedResponses.size
     val isInterceptEnabled by interceptManager.isInterceptEnabled.collectAsState()
 
     LaunchedEffect(externalUrl) {
@@ -288,12 +306,12 @@ fun AppScreen(externalUrl: String? = null) {
                         icon = {
                             BadgedBox(
                                 badge = {
-                                    if (pausedRequests.isNotEmpty()) {
+                                    if (totalPaused > 0) {
                                         Badge(
                                             containerColor = TertiaryContainer,
                                             contentColor = SurfaceContainerLowest
                                         ) {
-                                            Text("${pausedRequests.size}", fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                            Text("$totalPaused", fontSize = 9.sp, fontWeight = FontWeight.Bold)
                                         }
                                     } else if (isInterceptEnabled) {
                                         Badge(containerColor = Primary)
@@ -397,6 +415,7 @@ fun AppScreen(externalUrl: String? = null) {
                     onUrlConsumed = { targetBrowserUrl = null },
                     interceptManager = interceptManager,
                     isActive = isBrowser,
+                    isProxyReady = isProxyReady,
                     onNavigateToScope = {
                         previousScreen = currentScreen
                         currentScreen = Screen.TargetScope
@@ -541,11 +560,13 @@ fun BrowserScreen(
     onUrlConsumed: () -> Unit = {},
     interceptManager: InterceptManager = remember { InterceptManager.getInstance() },
     isActive: Boolean = true,
+    isProxyReady: Boolean = true,
     onNavigateToScope: () -> Unit = {}
 ) {
     var urlInput by remember { mutableStateOf(TextFieldValue(targetUrl ?: "https://www.google.com")) }
     var isAddressBarFocused by remember { mutableStateOf(false) }
     var isUserEditing by remember { mutableStateOf(false) }
+    var hasLoadedInitialUrl by remember { mutableStateOf(false) }
     var webView: WebView? by remember { mutableStateOf(null) }
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
@@ -554,8 +575,28 @@ fun BrowserScreen(
     var zoomPercent by remember { mutableIntStateOf(100) }
     var showZoomMenu by remember { mutableStateOf(false) }
 
+    var pendingFilePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    val fileChooserLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = pendingFilePathCallback
+        pendingFilePathCallback = null
+        val uris = FileChooserHelper.parseResultUris(result.resultCode, result.data)
+        callback?.onReceiveValue(uris)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingFilePathCallback?.onReceiveValue(null)
+            pendingFilePathCallback = null
+        }
+    }
+
     val isInterceptEnabled by interceptManager.isInterceptEnabled.collectAsState()
     val pausedRequests by interceptManager.pausedRequests.collectAsState()
+    val pausedResponses by interceptManager.pausedResponses.collectAsState()
+    val totalPaused = pausedRequests.size + pausedResponses.size
 
     val context = LocalContext.current
 
@@ -582,13 +623,20 @@ fun BrowserScreen(
         }
     }
 
-    LaunchedEffect(targetUrl) {
+    LaunchedEffect(targetUrl, webView, isProxyReady) {
+        val wv = webView ?: return@LaunchedEffect
+        if (!isProxyReady) return@LaunchedEffect
+
         if (!targetUrl.isNullOrBlank()) {
             urlInput = TextFieldValue(targetUrl)
             isUserEditing = false
-            webView?.stopLoading()
-            webView?.loadUrl(targetUrl)
+            hasLoadedInitialUrl = true
+            wv.stopLoading()
+            wv.loadUrl(targetUrl)
             onUrlConsumed()
+        } else if (!hasLoadedInitialUrl) {
+            hasLoadedInitialUrl = true
+            wv.loadUrl(urlInput.text)
         }
     }
 
@@ -661,7 +709,8 @@ fun BrowserScreen(
                 },
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 4.dp),
+                    .padding(horizontal = 4.dp)
+                    .onFocusChanged { isAddressBarFocused = it.isFocused },
                 shape = RoundedCornerShape(12.dp),
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
@@ -742,13 +791,13 @@ fun BrowserScreen(
                         fontFamily = FontFamily.Monospace,
                         color = if (isInterceptEnabled) Tertiary else OnSurfaceVariant
                     )
-                    if (pausedRequests.isNotEmpty()) {
+                    if (totalPaused > 0) {
                         Spacer(modifier = Modifier.width(4.dp))
                         Badge(
                             containerColor = TertiaryContainer,
                             contentColor = SurfaceContainerLowest
                         ) {
-                            Text("${pausedRequests.size}", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text("$totalPaused", fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -761,8 +810,8 @@ fun BrowserScreen(
                     Thread {
                         LocalHttpsTestServer.start()
                         val testUrl = LocalHttpsTestServer.getTestUrl()
-                        urlInput = TextFieldValue(testUrl)
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            urlInput = TextFieldValue(testUrl)
                             webView?.stopLoading()
                             webView?.loadUrl(testUrl)
                         }
@@ -955,6 +1004,30 @@ fun BrowserScreen(
                     }
 
                     webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: android.webkit.WebResourceRequest?
+                        ): Boolean {
+                            val uri = request?.url ?: return false
+                            val scheme = uri.scheme?.lowercase() ?: return false
+                            if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob" || scheme == "data") {
+                                return false
+                            }
+                            return try {
+                                val intent = if (scheme == "intent") {
+                                    Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                                } else {
+                                    Intent(Intent.ACTION_VIEW, uri)
+                                }
+                                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(intent)
+                                true
+                            } catch (e: Exception) {
+                                Log.w("MainActivity", "No handler for external URI scheme '$scheme': ${e.message}")
+                                true
+                            }
+                        }
+
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             isLoading = true
                             if (url != null && !isAddressBarFocused && !isUserEditing) {
@@ -1019,13 +1092,48 @@ fun BrowserScreen(
                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
                             progress = newProgress
                         }
+
+                        override fun onShowFileChooser(
+                            view: WebView?,
+                            filePathCallback: ValueCallback<Array<Uri>>?,
+                            fileChooserParams: FileChooserParams?
+                        ): Boolean {
+                            // Cancel any prior pending callback
+                            pendingFilePathCallback?.onReceiveValue(null)
+                            pendingFilePathCallback = filePathCallback
+
+                            if (filePathCallback == null) return false
+
+                            return try {
+                                val intent = FileChooserHelper.createFileChooserIntent(fileChooserParams)
+                                val chooserIntent = Intent.createChooser(intent, "Select File")
+                                fileChooserLauncher.launch(chooserIntent)
+                                true
+                            } catch (e: Exception) {
+                                Log.e("MainActivity", "Failed to launch file chooser", e)
+                                pendingFilePathCallback?.onReceiveValue(null)
+                                pendingFilePathCallback = null
+                                false
+                            }
+                        }
                     }
 
-                    loadUrl(urlInput.text)
+                    // Initial load is triggered by LaunchedEffect(targetUrl, webView, isProxyReady)
+                    // once ProxyController.setProxyOverride has completed.
                 }
             },
             update = {
                 webView = it
+            },
+            onRelease = { wv ->
+                if (webView === wv) {
+                    webView = null
+                }
+                wv.stopLoading()
+                wv.webViewClient = WebViewClient()
+                wv.webChromeClient = null
+                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                wv.destroy()
             }
         )
     }

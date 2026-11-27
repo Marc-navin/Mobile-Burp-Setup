@@ -305,5 +305,32 @@ class RequestContextActionsTest {
         assertEquals("https://example.com/secure", savedCopy?.url)
         assertArrayEquals("Confidential".toByteArray(Charsets.UTF_8), savedCopy?.responseBody)
     }
+
+    @Test
+    fun testSanitizeRequestHeaders_dropsRequestLine_preservesHttp1HeaderValues() {
+        val historyHeaders = listOf(
+            "POST /login HTTP/1.1",
+            "Host: example.com",
+            "Referer: https://example.com/docs/HTTP/1.1/guide",
+            "Via: 1.1 proxy.local (HTTP/1.0)",
+            "Cookie: sid=abc"
+        )
+        val sanitizedHistory = sanitizeRequestHeaders(historyHeaders)
+        assertEquals(
+            listOf(
+                "Host: example.com",
+                "Referer: https://example.com/docs/HTTP/1.1/guide",
+                "Via: 1.1 proxy.local (HTTP/1.0)",
+                "Cookie: sid=abc"
+            ),
+            sanitizedHistory
+        )
+
+        val interceptHeaders = listOf(
+            "Host: example.com",
+            "Referer: https://example.com/HTTP/1.1"
+        )
+        assertEquals(interceptHeaders, sanitizeRequestHeaders(interceptHeaders))
+    }
 }
 

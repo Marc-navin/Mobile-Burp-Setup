@@ -876,5 +876,128 @@ class VariationEngineTest {
             assertNull(res.errorMessage)
         }
     }
+
+    @Test
+    fun testExecuteSingleRequest_doesNotFollowRedirectChain_capturesLocationAndHeaders() {
+        val server = ServerSocket(0)
+        val port = server.localPort
+        val requestedPaths = Collections.synchronizedList(ArrayList<String>())
+        val connectionHeaders = Collections.synchronizedList(ArrayList<String>())
+        server.soTimeout = 5_000
+
+        val serverThread = Thread {
+            try {
+                // Accept up to 2 connections in case anything wrongly followed /dashboard
+                for (i in 0 until 2) {
+                    val client = try {
+                        server.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+                    val reqLine = reader.readLine() ?: ""
+                    val path = reqLine.split(" ").getOrNull(1) ?: ""
+                    requestedPaths.add(path)
+
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Connection:", ignoreCase = true)) {
+                            connectionHeaders.add(line)
+                        }
+                    }
+
+                    val writer = OutputStreamWriter(client.getOutputStream())
+                    if (path == "/login") {
+                        writer.write(
+                            "HTTP/1.1 302 Found\r\n" +
+                                "Location: /dashboard\r\n" +
+                                "Set-Cookie: sid=abc\r\n" +
+                                "Content-Length: 0\r\n" +
+                                "Connection: close\r\n\r\n"
+                        )
+                    } else {
+                        writer.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                    }
+                    writer.flush()
+                    client.close()
+                    if (path == "/login") {
+                        // Give a short window to verify no second /dashboard request arrives
+                        server.soTimeout = 250
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { server.close() } catch (_: Exception) {}
+            }
+        }
+        serverThread.start()
+
+        val target = TargetSummary("http", "127.0.0.1", port, "/login", 1, 0L)
+        val result = engine.executeSingleRequest(
+            index = 1,
+            payload = "admin",
+            request = HttpRequestData(
+                method = "POST",
+                url = "http://127.0.0.1:$port/login",
+                headers = listOf("Host: 127.0.0.1:$port", "Connection: keep-alive"),
+                body = "user=admin".toByteArray(StandardCharsets.UTF_8)
+            ),
+            target = target
+        )
+        serverThread.join(2_000)
+
+        assertEquals(listOf("/login"), requestedPaths)
+        assertEquals(listOf("Connection: close"), connectionHeaders)
+        assertEquals(302, result.statusCode)
+        assertEquals("HTTP/1.1 302 Found", result.statusLine)
+        assertEquals("/dashboard", result.location)
+        assertTrue(result.responseHeaders.contains("Location: /dashboard"))
+        assertTrue(result.responseHeaders.contains("Set-Cookie: sid=abc"))
+        assertEquals(0L, result.responseSizeBytes)
+        assertNull(result.errorMessage)
+    }
+
+    @Test
+    fun testExecuteSingleRequest_skipsInterim100Continue_captures302Found() {
+        val server = ServerSocket(0)
+        val port = server.localPort
+
+        val serverThread = Thread {
+            val client = server.accept()
+            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+            val writer = OutputStreamWriter(client.getOutputStream())
+            writer.write(
+                "HTTP/1.1 100 Continue\r\n\r\n" +
+                    "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            writer.flush()
+            client.close()
+            server.close()
+        }
+        serverThread.start()
+
+        val target = TargetSummary("http", "127.0.0.1", port, "/upload", 1, 0L)
+        val result = engine.executeSingleRequest(
+            index = 1,
+            payload = "test",
+            request = HttpRequestData(
+                method = "POST",
+                url = "http://127.0.0.1:$port/upload",
+                headers = listOf("Expect: 100-continue"),
+                body = "payload".toByteArray(StandardCharsets.UTF_8)
+            ),
+            target = target
+        )
+
+        assertEquals(302, result.statusCode)
+        assertEquals("HTTP/1.1 302 Found", result.statusLine)
+        assertEquals("/next", result.location)
+        assertNull(result.errorMessage)
+    }
 }
 

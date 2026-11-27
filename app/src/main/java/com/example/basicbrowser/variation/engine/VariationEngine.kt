@@ -43,6 +43,8 @@ class VariationEngine {
         const val MAX_STREAM_READ_BYTES = 50 * 1024 * 1024L // 50 MB safety ceiling for stream counting
         const val MAX_LINE_LENGTH = 16 * 1024 // 16 KB max HTTP line length
         const val MAX_HEADER_COUNT = 200 // Max header lines
+        const val MAX_CAPTURED_HEADERS = 64
+        const val MAX_INTERIM_RESPONSES = 5
     }
 
     private val isRunning = AtomicBoolean(false)
@@ -257,15 +259,17 @@ class VariationEngine {
             val socketIn = BufferedInputStream(transportSocket.getInputStream())
             val socketOut = transportSocket.getOutputStream()
 
-            // Normalize headers
+            // Normalize headers and enforce Connection: close on single-shot Variation requests
             val repeaterHelper = RepeaterEngine.getInstance()
-            val normalizedHeaders = repeaterHelper.normalizeRequestHeaders(
-                rawHeaders = request.headers,
-                host = host,
-                port = port,
-                scheme = target.scheme,
-                body = request.body,
-                method = request.method
+            val normalizedHeaders = enforceConnectionClose(
+                repeaterHelper.normalizeRequestHeaders(
+                    rawHeaders = request.headers,
+                    host = host,
+                    port = port,
+                    scheme = target.scheme,
+                    body = request.body,
+                    method = request.method
+                )
             )
 
             // Parse path and query
@@ -289,31 +293,55 @@ class VariationEngine {
                 throw IOException("Job was stopped.")
             }
 
-            // Read Status Line
-            val statusLine = readLine(socketIn) ?: throw IOException("Server closed connection prematurely.")
-            val statusParts = statusLine.split(" ", limit = 3)
-            val statusCode = if (statusParts.size >= 2) statusParts[1].toIntOrNull() else null
-
-            // Read Headers
+            // Read Status Line and Headers, skipping 1xx interim responses (e.g. 100 Continue)
+            var statusLine: String
+            var statusCode: Int?
+            val capturedHeaders = ArrayList<String>()
+            var locationHeader: String? = null
             var responseContentLength: Long = -1
             var isChunked = false
-            var headerCount = 0
+            var interimCount = 0
 
             while (true) {
-                val headerLine = readLine(socketIn) ?: break
-                if (headerLine.isEmpty()) break
-                headerCount++
-                if (headerCount > MAX_HEADER_COUNT) {
-                    throw IOException("HTTP response headers exceeded limit of $MAX_HEADER_COUNT.")
+                statusLine = readLine(socketIn) ?: throw IOException("Server closed connection prematurely.")
+                val statusParts = statusLine.split(" ", limit = 3)
+                statusCode = if (statusParts.size >= 2) statusParts[1].toIntOrNull() else null
+
+                capturedHeaders.clear()
+                locationHeader = null
+                responseContentLength = -1
+                isChunked = false
+                var headerCount = 0
+
+                while (true) {
+                    val headerLine = readLine(socketIn) ?: break
+                    if (headerLine.isEmpty()) break
+                    headerCount++
+                    if (headerCount > MAX_HEADER_COUNT) {
+                        throw IOException("HTTP response headers exceeded limit of $MAX_HEADER_COUNT.")
+                    }
+
+                    if (capturedHeaders.size < MAX_CAPTURED_HEADERS) {
+                        capturedHeaders.add(headerLine)
+                    }
+                    if (locationHeader == null && headerLine.startsWith("Location:", ignoreCase = true)) {
+                        locationHeader = headerLine.substringAfter(":").trim()
+                    }
+                    if (headerLine.startsWith("Content-Length:", ignoreCase = true)) {
+                        responseContentLength = headerLine.substringAfter(":").trim().toLongOrNull() ?: -1
+                    }
+                    if (headerLine.startsWith("Transfer-Encoding:", ignoreCase = true) &&
+                        headerLine.contains("chunked", ignoreCase = true)
+                    ) {
+                        isChunked = true
+                    }
                 }
 
-                if (headerLine.startsWith("Content-Length:", ignoreCase = true)) {
-                    responseContentLength = headerLine.substringAfter(":").trim().toLongOrNull() ?: -1
-                }
-                if (headerLine.startsWith("Transfer-Encoding:", ignoreCase = true) &&
-                    headerLine.contains("chunked", ignoreCase = true)
-                ) {
-                    isChunked = true
+                val isInterim = statusCode != null && statusCode in 100..199 && statusCode != 101
+                if (!isInterim) break
+                interimCount++
+                if (interimCount >= MAX_INTERIM_RESPONSES) {
+                    throw IOException("HTTP interim responses exceeded limit of $MAX_INTERIM_RESPONSES.")
                 }
             }
 
@@ -345,7 +373,10 @@ class VariationEngine {
                 attackType = attackType,
                 positionPayloads = positionPayloads,
                 rawRequestText = rawRequestText,
-                activeInsertionPoint = activeInsertionPoint
+                activeInsertionPoint = activeInsertionPoint,
+                statusLine = statusLine,
+                location = locationHeader,
+                responseHeaders = capturedHeaders
             )
 
         } catch (e: Exception) {
@@ -482,6 +513,11 @@ class VariationEngine {
             }
         }
         return sb.toString()
+    }
+
+    private fun enforceConnectionClose(headers: List<String>): List<String> {
+        val filtered = headers.filterNot { it.startsWith("Connection:", ignoreCase = true) }
+        return filtered + "Connection: close"
     }
 
     private fun closeQuietly(closeable: Closeable?) {

@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.sp
 import com.example.basicbrowser.data.model.HttpHistoryItem
 import com.example.basicbrowser.data.repository.HttpHistoryRepository
 import com.example.basicbrowser.proxy.intercept.HttpRequestData
+import com.example.basicbrowser.proxy.multipart.MultipartParser
+import com.example.basicbrowser.proxy.multipart.ParsedMultipartBody
 import com.example.basicbrowser.repeater.data.RepeaterRepository
 import java.nio.charset.StandardCharsets
 
@@ -265,6 +267,7 @@ private fun RequestTabContent(item: HttpHistoryItem) {
             body = item.requestBody,
             headers = item.requestHeaders,
             truncated = item.requestBodyTruncated,
+            multipartData = item.multipartData,
             emptyMessage = "(No request body)"
         )
     }
@@ -358,9 +361,32 @@ private fun ResponseTabContent(item: HttpHistoryItem) {
 
         // --- 3. Body Section ---
         val bodySize = item.responseBody?.size ?: 0
+        val encodingBadge = when {
+            item.responseDecodingError != null -> " — Decode Error"
+            item.responseBodyDecoded && !item.responseContentEncoding.isNullOrBlank() -> " (${item.responseContentEncoding} decoded)"
+            !item.responseContentEncoding.isNullOrBlank() -> " (${item.responseContentEncoding})"
+            else -> ""
+        }
         SectionTitle(
-            title = if (bodySize > 0) "Body ($bodySize bytes)" else "Body"
+            title = if (bodySize > 0) "Body ($bodySize bytes)$encodingBadge" else "Body$encodingBadge"
         )
+
+        if (item.responseDecodingError != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            ) {
+                Text(
+                    text = "Content decoding warning: ${item.responseDecodingError}",
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
 
         BodyContainer(
             body = item.responseBody,
@@ -521,6 +547,7 @@ private fun BodyContainer(
     body: ByteArray?,
     headers: List<String>,
     truncated: Boolean,
+    multipartData: ParsedMultipartBody? = null,
     emptyMessage: String
 ) {
     if (body == null || body.isEmpty()) {
@@ -531,6 +558,12 @@ private fun BodyContainer(
             modifier = Modifier.padding(vertical = 4.dp)
         )
         return
+    }
+
+    val resolvedMultipart = remember(body, multipartData) {
+        multipartData ?: if (MultipartParser.isMultipart(headers.firstOrNull { it.startsWith("Content-Type:", true) })) {
+            MultipartParser.parse(headers, body, truncated)
+        } else null
     }
 
     Column {
@@ -552,13 +585,165 @@ private fun BodyContainer(
             }
         }
 
-        val analysis = remember(body) {
-            analyzeBody(body, headers)
-        }
+        if (resolvedMultipart != null) {
+            // Multipart Form Data Inspection Card
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Multipart Form Data (${resolvedMultipart.parts.size} parts)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "${resolvedMultipart.fileCount} file(s), ${resolvedMultipart.fieldCount} field(s)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
 
-        var showFullText by remember(body) { mutableStateOf(false) }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Boundary: ${resolvedMultipart.boundary}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
-        if (analysis.isBinary) {
+                    if (resolvedMultipart.isTruncated) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "⚠️ Incomplete capture: Payload exceeded 1 MB limit. Metadata shows captured prefix only.",
+                            fontSize = 11.sp,
+                            color = Color(0xFFB45309),
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    resolvedMultipart.parts.forEachIndexed { index, part ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${index + 1}. ${part.name ?: "(unnamed)"}",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (part.isFile) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primaryContainer,
+                                                shape = RoundedCornerShape(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = "FILE",
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        } else {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                                shape = RoundedCornerShape(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = "FIELD",
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+
+                                        if (part.isTruncated) {
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Surface(
+                                                color = Color(0xFFFEF3C7),
+                                                shape = RoundedCornerShape(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = "TRUNCATED",
+                                                    color = Color(0xFFB45309),
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (part.isFile) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "Filename: ${part.filename}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "Size: ${part.size} bytes | Content-Type: ${part.contentType ?: "not specified"}",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else if (part.textValue != null) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    SelectionContainer {
+                                        Text(
+                                            text = part.textValue,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "(Binary data, ${part.size} bytes)",
+                                        fontSize = 11.sp,
+                                        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            val analysis = remember(body) {
+                analyzeBody(body, headers)
+            }
+
+            var showFullText by remember(body) { mutableStateOf(false) }
+
+            if (analysis.isBinary) {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 shape = RoundedCornerShape(8.dp),
@@ -644,6 +829,7 @@ private fun BodyContainer(
             }
         }
     }
+}
 }
 
 /**

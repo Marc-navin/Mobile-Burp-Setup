@@ -221,12 +221,14 @@ class ConnectHandler(
         }
 
         val serverSocket = connectedSocket
+        ProxyResourceManager.trackUpstreamSocket(serverSocket)
 
         // 3. Verify TLS CA readiness before replying to client
         val caReady = caReadinessChecker()
         if (!caReady) {
             Log.w(TAG, "CA not initialized — cannot intercept TLS for $destHost:$destPort")
             sendError(clientOut, 502, "Bad Gateway — TLS interception unavailable (CA not ready)")
+            ProxyResourceManager.untrackUpstreamSocket(serverSocket)
             closeQuietly(serverSocket)
             closeQuietly(clientSocket)
             return
@@ -242,11 +244,13 @@ class ConnectHandler(
             Log.i(TAG, "CONNECT established to $destHost:$destPort")
         } catch (e: IOException) {
             Log.w(TAG, "Failed to send 200 Connection Established to client: ${e.message}")
+            ProxyResourceManager.untrackUpstreamSocket(serverSocket)
             closeQuietly(serverSocket)
             return
         }
 
         // 4. TLS interception — terminate TLS on both sides and relay HTTP
+        ProxyResourceManager.untrackUpstreamSocket(serverSocket)
         TlsInterceptor.intercept(
             clientSocket = clientSocket,
             clientIn = clientIn,

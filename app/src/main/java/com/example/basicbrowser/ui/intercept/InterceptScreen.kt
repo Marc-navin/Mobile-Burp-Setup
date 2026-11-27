@@ -1,15 +1,14 @@
 package com.example.basicbrowser.ui.intercept
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -19,22 +18,57 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
-import com.example.basicbrowser.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.basicbrowser.R
 import com.example.basicbrowser.data.model.HighlightColor
 import com.example.basicbrowser.data.model.RequestAnnotation
 import com.example.basicbrowser.data.repository.RequestAnnotationRepository
 import com.example.basicbrowser.filter.data.TrafficFilterRepository
 import com.example.basicbrowser.filter.engine.TrafficFilterEngine
+import com.example.basicbrowser.filter.model.ProtocolFilter
+import com.example.basicbrowser.filter.model.ScopeFilterOption
 import com.example.basicbrowser.filter.ui.TrafficFilterBottomSheet
+import com.example.basicbrowser.proxy.intercept.InterceptDirection
 import com.example.basicbrowser.proxy.intercept.InterceptManager
 import com.example.basicbrowser.proxy.intercept.InterceptedRequest
+import com.example.basicbrowser.proxy.intercept.InterceptedResponse
 import com.example.basicbrowser.scope.data.ScopeRepository
-import com.example.basicbrowser.ui.menu.RequestContextBottomSheet
 import com.example.basicbrowser.theme.*
+import com.example.basicbrowser.ui.menu.RequestContextBottomSheet
+import java.util.Locale
+
+sealed class InterceptQueueItem {
+    abstract val id: String
+    abstract val direction: InterceptDirection
+    abstract val url: String
+    abstract val method: String
+    abstract val isHttps: Boolean
+    abstract val hostname: String
+    abstract val createdAt: Long
+
+    data class Request(val request: InterceptedRequest) : InterceptQueueItem() {
+        override val id: String get() = request.id
+        override val direction: InterceptDirection get() = InterceptDirection.REQUEST
+        override val url: String get() = request.originalRequest.url
+        override val method: String get() = request.originalRequest.method
+        override val isHttps: Boolean get() = request.isHttps
+        override val hostname: String get() = request.hostname
+        override val createdAt: Long get() = request.createdAt
+    }
+
+    data class Response(val response: InterceptedResponse) : InterceptQueueItem() {
+        override val id: String get() = response.id
+        override val direction: InterceptDirection get() = InterceptDirection.RESPONSE
+        override val url: String get() = response.requestUrl
+        override val method: String get() = response.requestMethod
+        override val isHttps: Boolean get() = response.isHttps
+        override val hostname: String get() = response.hostname
+        override val createdAt: Long get() = response.createdAt
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -56,18 +90,47 @@ fun InterceptScreen(
 
     val isInterceptEnabled by manager.isInterceptEnabled.collectAsState()
     val pausedRequests by manager.pausedRequests.collectAsState()
+    val pausedResponses by manager.pausedResponses.collectAsState()
     val interceptFilterState by filterRepository.interceptFilterState.collectAsState()
     val scopeRules by scopeRepository.rules.collectAsState()
     val annotations by annotationRepo.annotations.collectAsState()
     val savedRequests by annotationRepo.savedRequests.collectAsState()
 
     var showFilterSheet by remember { mutableStateOf(false) }
-    var contextMenuItem by remember { mutableStateOf<InterceptedRequest?>(null) }
+    var contextMenuItem by remember { mutableStateOf<InterceptQueueItem?>(null) }
 
-    // Display-only filtering: purely determines which requests are rendered in the list.
-    // Underlying InterceptManager queue is never altered by display filtering.
-    val filteredPausedRequests = remember(pausedRequests, interceptFilterState, scopeRules) {
+    val totalPausedCount = pausedRequests.size + pausedResponses.size
+
+    val filteredRequests = remember(pausedRequests, interceptFilterState, scopeRules) {
         TrafficFilterEngine.filterInterceptedRequests(pausedRequests, interceptFilterState, scopeRepository)
+    }
+
+    val filteredResponses = remember(pausedResponses, interceptFilterState, scopeRules) {
+        if (interceptFilterState.isDefault()) {
+            pausedResponses
+        } else {
+            pausedResponses.filter { res ->
+                if (interceptFilterState.scopeFilter == ScopeFilterOption.SHOW_ONLY_IN_SCOPE ||
+                    interceptFilterState.scopeFilter == ScopeFilterOption.HIDE_OUT_OF_SCOPE
+                ) {
+                    if (!scopeRepository.isInScope(res.requestUrl)) return@filter false
+                }
+                if (interceptFilterState.protocolFilter == ProtocolFilter.HTTP_ONLY && res.isHttps) return@filter false
+                if (interceptFilterState.protocolFilter == ProtocolFilter.HTTPS_ONLY && !res.isHttps) return@filter false
+                if (interceptFilterState.selectedMethods.isNotEmpty() &&
+                    !interceptFilterState.selectedMethods.contains(res.requestMethod.uppercase(Locale.ROOT))
+                ) {
+                    return@filter false
+                }
+                true
+            }
+        }
+    }
+
+    val queueItems = remember(filteredRequests, filteredResponses) {
+        val reqs = filteredRequests.map { InterceptQueueItem.Request(it) }
+        val resps = filteredResponses.map { InterceptQueueItem.Response(it) }
+        (reqs + resps).sortedBy { it.createdAt }
     }
 
     if (showFilterSheet) {
@@ -78,25 +141,43 @@ fun InterceptScreen(
             onReset = { filterRepository.resetInterceptFilter() },
             onNavigateToScope = onNavigateToScope,
             title = "Intercept Filters",
-            visibleCount = filteredPausedRequests.size,
-            totalCount = pausedRequests.size
+            visibleCount = queueItems.size,
+            totalCount = totalPausedCount
         )
     }
 
     if (contextMenuItem != null) {
         val item = contextMenuItem!!
-        RequestContextBottomSheet(
-            id = item.id,
-            url = item.originalRequest.url,
-            method = item.originalRequest.method,
-            requestHeaders = item.originalRequest.headers,
-            requestBody = item.originalRequest.body,
-            isIntercept = true,
-            onDismiss = { contextMenuItem = null },
-            onNavigateToBrowser = onNavigateToBrowser,
-            onNavigateToRepeater = onNavigateToRepeater,
-            onNavigateToVariation = onNavigateToVariation
-        )
+        when (item) {
+            is InterceptQueueItem.Request -> {
+                RequestContextBottomSheet(
+                    id = item.id,
+                    url = item.url,
+                    method = item.method,
+                    requestHeaders = item.request.originalRequest.headers,
+                    requestBody = item.request.originalRequest.body,
+                    isIntercept = true,
+                    onDismiss = { contextMenuItem = null },
+                    onNavigateToBrowser = onNavigateToBrowser,
+                    onNavigateToRepeater = onNavigateToRepeater,
+                    onNavigateToVariation = onNavigateToVariation
+                )
+            }
+            is InterceptQueueItem.Response -> {
+                RequestContextBottomSheet(
+                    id = item.id,
+                    url = item.url,
+                    method = item.method,
+                    requestHeaders = item.response.originalResponse.headers,
+                    requestBody = item.response.originalResponse.body,
+                    isIntercept = true,
+                    onDismiss = { contextMenuItem = null },
+                    onNavigateToBrowser = onNavigateToBrowser,
+                    onNavigateToRepeater = onNavigateToRepeater,
+                    onNavigateToVariation = onNavigateToVariation
+                )
+            }
+        }
     }
 
     Scaffold(
@@ -124,14 +205,14 @@ fun InterceptScreen(
                             color = OnSurface
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        if (pausedRequests.isNotEmpty()) {
+                        if (totalPausedCount > 0) {
                             val isFiltered = !interceptFilterState.isDefault()
                             Badge(
                                 containerColor = if (isFiltered) SurfaceContainerHigh else TertiaryContainer,
                                 contentColor = if (isFiltered) Primary else SurfaceContainerLowest
                             ) {
                                 Text(
-                                    text = if (isFiltered) "${filteredPausedRequests.size}/${pausedRequests.size}" else "${pausedRequests.size}",
+                                    text = if (isFiltered) "${queueItems.size}/$totalPausedCount" else "$totalPausedCount",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -145,7 +226,6 @@ fun InterceptScreen(
                     }
                 },
                 actions = {
-                    // Filter Settings Button with active badge
                     val activeFilters = interceptFilterState.activeFilterCount()
                     IconButton(onClick = { showFilterSheet = true }) {
                         BadgedBox(
@@ -154,27 +234,19 @@ fun InterceptScreen(
                                     Badge(
                                         containerColor = Primary,
                                         contentColor = OnPrimary
-                                    ) { Text("$activeFilters") }
+                                    ) {
+                                        Text("$activeFilters", fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_filter_sliders),
-                                contentDescription = "Filter",
-                                tint = OnSurface,
-                                modifier = Modifier.size(18.dp)
+                                contentDescription = "Intercept Filters",
+                                tint = if (activeFilters > 0) Primary else OnSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
-                    }
-
-                    // Scope Manager Quick Button
-                    IconButton(onClick = onNavigateToScope) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_scope_target),
-                            contentDescription = "Scope",
-                            tint = OnSurface,
-                            modifier = Modifier.size(18.dp)
-                        )
                     }
                 }
             )
@@ -183,19 +255,15 @@ fun InterceptScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Surface)
                 .padding(paddingValues)
         ) {
-            // Master Intercept Toggle Card
+            // Master Intercept Switch Card
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (isInterceptEnabled) TertiaryContainer.copy(alpha = 0.5f) else SurfaceContainerHigh
-                ),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, if (isInterceptEnabled) Tertiary.copy(alpha = 0.5f) else SurfaceContainerHigh),
                 colors = CardDefaults.cardColors(
                     containerColor = SurfaceContainerLow
                 )
@@ -229,9 +297,9 @@ fun InterceptScreen(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (isInterceptEnabled) {
-                                "Pausing requests before forwarding (max ${manager.maxPaused})"
+                                "Pausing traffic before relaying (max ${manager.maxPaused})"
                             } else {
-                                "Requests pass through directly without pausing"
+                                "Traffic passes through directly without pausing"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = OnSurfaceVariant
@@ -251,7 +319,7 @@ fun InterceptScreen(
             }
 
             // Queue controls & count bar
-            if (pausedRequests.isNotEmpty()) {
+            if (totalPausedCount > 0) {
                 Surface(
                     color = SurfaceContainerLow,
                     shape = RoundedCornerShape(8.dp),
@@ -270,9 +338,9 @@ fun InterceptScreen(
                         val isFiltered = !interceptFilterState.isDefault()
                         Text(
                             text = if (isFiltered) {
-                                "Paused: ${filteredPausedRequests.size}/${pausedRequests.size} (${pausedRequests.size - filteredPausedRequests.size} hidden)"
+                                "Paused: ${queueItems.size}/$totalPausedCount (${totalPausedCount - queueItems.size} hidden)"
                             } else {
-                                "Paused: ${pausedRequests.size} / ${manager.maxPaused}"
+                                "Paused: $totalPausedCount / ${manager.maxPaused}"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
@@ -308,8 +376,8 @@ fun InterceptScreen(
                 }
             }
 
-            // List of paused requests or Empty state
-            if (pausedRequests.isEmpty()) {
+            // List of paused items or Empty state
+            if (totalPausedCount == 0) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -336,7 +404,7 @@ fun InterceptScreen(
                         }
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            text = if (isInterceptEnabled) "Waiting for requests…" else "Intercept is paused",
+                            text = if (isInterceptEnabled) "Waiting for traffic…" else "Intercept is paused",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = OnSurface
@@ -344,7 +412,7 @@ fun InterceptScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = if (isInterceptEnabled) {
-                                "Browse any HTTP or HTTPS webpage to inspect and edit requests before they are sent."
+                                "Browse any HTTP or HTTPS webpage to inspect and edit requests and responses."
                             } else {
                                 "Toggle Intercept to ACTIVE to pause incoming requests."
                             },
@@ -355,8 +423,7 @@ fun InterceptScreen(
                         )
                     }
                 }
-            } else if (filteredPausedRequests.isEmpty()) {
-                // Paused requests exist in the underlying queue, but all are hidden by active filters
+            } else if (queueItems.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -375,14 +442,14 @@ fun InterceptScreen(
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "No requests match active display filters",
+                            text = "No items match active display filters",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = OnSurface
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "${pausedRequests.size} request(s) paused in queue. Adjust or reset filters to display them.",
+                            text = "$totalPausedCount item(s) paused in queue. Adjust or reset filters to display them.",
                             style = MaterialTheme.typography.bodySmall,
                             color = OnSurfaceVariant,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -406,14 +473,14 @@ fun InterceptScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(filteredPausedRequests, key = { it.id }) { item ->
-                        val isInScope = remember(item.originalRequest.url, scopeRules) {
-                            scopeRepository.isInScope(item.originalRequest.url)
+                    items(queueItems, key = { it.id }) { item ->
+                        val isInScope = remember(item.url, scopeRules) {
+                            scopeRepository.isInScope(item.url)
                         }
                         val itemAnnotation = annotations[item.id]
                         val isItemSaved = savedRequests.any { it.id == item.id }
 
-                        InterceptedRequestCard(
+                        InterceptQueueCard(
                             item = item,
                             isInScope = isInScope,
                             annotation = itemAnnotation,
@@ -422,15 +489,15 @@ fun InterceptScreen(
                             onLongClick = { contextMenuItem = item },
                             onMenuClick = { contextMenuItem = item },
                             onForward = {
-                                val pending = manager.getPausedRequest(item.id)
-                                if (pending != null && !pending.future.isDone) {
-                                    manager.forward(item.id)
+                                when (item) {
+                                    is InterceptQueueItem.Request -> manager.forward(item.id)
+                                    is InterceptQueueItem.Response -> manager.forwardResponse(item.id)
                                 }
                             },
                             onDrop = {
-                                val pending = manager.getPausedRequest(item.id)
-                                if (pending != null && !pending.future.isDone) {
-                                    manager.drop(item.id)
+                                when (item) {
+                                    is InterceptQueueItem.Request -> manager.drop(item.id)
+                                    is InterceptQueueItem.Response -> manager.dropResponse(item.id)
                                 }
                             }
                         )
@@ -443,8 +510,8 @@ fun InterceptScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun InterceptedRequestCard(
-    item: InterceptedRequest,
+private fun InterceptQueueCard(
+    item: InterceptQueueItem,
     isInScope: Boolean,
     annotation: RequestAnnotation? = null,
     isSaved: Boolean = false,
@@ -474,7 +541,7 @@ private fun InterceptedRequestCard(
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            // Header Row: Method + Protocol + Scope Badge + Indicators + Overflow Menu
+            // Header Row: Direction (REQ/RES) + Method + Protocol + Scope + Status
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -482,21 +549,61 @@ private fun InterceptedRequestCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Method pill
+                    // Direction badge (REQ / RES)
+                    val isReq = item is InterceptQueueItem.Request
                     Surface(
-                        color = methodBgColor(item.originalRequest.method),
+                        color = if (isReq) Color(0xFF2563EB) else Color(0xFF7C3AED),
                         shape = RoundedCornerShape(4.dp)
                     ) {
                         Text(
-                            text = item.originalRequest.method,
-                            color = methodTextColor(item.originalRequest.method),
+                            text = if (isReq) "REQ" else "RES",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+
+                    // Method pill
+                    Surface(
+                        color = methodBgColor(item.method),
+                        shape = RoundedCornerShape(4.dp)
+                    ) {
+                        Text(
+                            text = item.method,
+                            color = methodTextColor(item.method),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
+                    }
+
+                    // For Response: Status code badge
+                    if (item is InterceptQueueItem.Response) {
+                        val statusCode = item.response.originalResponse.statusCode
+                        val (statusBg, statusFg) = when (statusCode) {
+                            in 200..299 -> Pair(Color(0xFFDCFCE7), Color(0xFF166534))
+                            in 300..399 -> Pair(Color(0xFFE0E7FF), Color(0xFF3730A3))
+                            in 400..499 -> Pair(Color(0xFFFEF3C7), Color(0xFF92400E))
+                            else -> Pair(Color(0xFFFEE2E2), Color(0xFF991B1B))
+                        }
+                        Surface(
+                            color = statusBg,
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                text = "$statusCode",
+                                color = statusFg,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
                     }
 
                     // Protocol badge
@@ -555,15 +662,12 @@ private fun InterceptedRequestCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // ID fragment
                     Text(
                         text = "#${item.id.take(6)}",
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = OnSurfaceVariant
                     )
-
-                    // Overflow menu button
                     IconButton(
                         onClick = onMenuClick,
                         modifier = Modifier.size(24.dp)
@@ -582,7 +686,7 @@ private fun InterceptedRequestCard(
 
             // URL
             Text(
-                text = item.originalRequest.url,
+                text = item.url,
                 fontSize = 13.sp,
                 fontFamily = FontFamily.Monospace,
                 color = OnSurface,
@@ -599,12 +703,18 @@ private fun InterceptedRequestCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Info text
-                val bodySize = item.originalRequest.body?.size ?: 0
+                val headersCount = when (item) {
+                    is InterceptQueueItem.Request -> item.request.originalRequest.headers.size
+                    is InterceptQueueItem.Response -> item.response.originalResponse.headers.size
+                }
+                val bodySize = when (item) {
+                    is InterceptQueueItem.Request -> item.request.originalRequest.body?.size ?: 0
+                    is InterceptQueueItem.Response -> item.response.originalResponse.body?.size ?: 0
+                }
                 val infoText = if (bodySize > 0) {
-                    "${item.originalRequest.headers.size} headers • $bodySize bytes"
+                    "$headersCount headers • $bodySize bytes"
                 } else {
-                    "${item.originalRequest.headers.size} headers"
+                    "$headersCount headers"
                 }
                 Text(
                     text = infoText,
@@ -613,30 +723,29 @@ private fun InterceptedRequestCard(
                     color = Outline
                 )
 
-                // Quick Forward / Drop buttons
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = onForward,
                         shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = Primary,
-                            contentColor = OnPrimary
+                            containerColor = Color(0xFF16A34A),
+                            contentColor = Color.White
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                        modifier = Modifier.height(30.dp)
+                        modifier = Modifier.height(28.dp)
                     ) {
                         Text("Forward", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
-                    Button(
+
+                    FilledTonalButton(
                         onClick = onDrop,
                         shape = RoundedCornerShape(6.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ErrorContainer.copy(alpha = 0.35f),
-                            contentColor = Error
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
                         ),
-                        border = BorderStroke(1.dp, Error.copy(alpha = 0.4f)),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                        modifier = Modifier.height(30.dp)
+                        modifier = Modifier.height(28.dp)
                     ) {
                         Text("Drop", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }

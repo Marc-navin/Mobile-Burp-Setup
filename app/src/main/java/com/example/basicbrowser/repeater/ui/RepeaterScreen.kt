@@ -377,8 +377,18 @@ private fun RepeaterItemContent(
                             Text(title, fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                             if (index == 1 && item.response?.statusCode != null) {
                                 Spacer(modifier = Modifier.width(4.dp))
+                                val badgeBg = when (item.response.statusCode / 100) {
+                                    2 -> Status2xxBg
+                                    3 -> Color(0xFF1565C0).copy(alpha = 0.15f)
+                                    else -> Status4xxBg
+                                }
+                                val badgeFg = when (item.response.statusCode / 100) {
+                                    2 -> Secondary
+                                    3 -> Color(0xFF1565C0)
+                                    else -> Error
+                                }
                                 Surface(
-                                    color = if (item.response.statusCode in 200..299) Status2xxBg else Status4xxBg,
+                                    color = badgeBg,
                                     shape = RoundedCornerShape(4.dp)
                                 ) {
                                     Text(
@@ -386,7 +396,7 @@ private fun RepeaterItemContent(
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         fontFamily = FontFamily.Monospace,
-                                        color = if (item.response.statusCode in 200..299) Secondary else Error,
+                                        color = badgeFg,
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                                     )
                                 }
@@ -646,15 +656,25 @@ private fun RepeaterItemContent(
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         if (resp.statusCode != null) {
+                                            val respBadgeBg = when (resp.statusCode / 100) {
+                                                2 -> Color(0xFFDCFCE7)
+                                                3 -> Color(0xFF1565C0).copy(alpha = 0.15f)
+                                                else -> Color(0xFFFEE2E2)
+                                            }
+                                            val respBadgeFg = when (resp.statusCode / 100) {
+                                                2 -> Color(0xFF15803D)
+                                                3 -> Color(0xFF1565C0)
+                                                else -> Color(0xFFB91C1C)
+                                            }
                                             Surface(
-                                                color = if (resp.statusCode in 200..299) Color(0xFFDCFCE7) else Color(0xFFFEE2E2),
+                                                color = respBadgeBg,
                                                 shape = RoundedCornerShape(4.dp)
                                             ) {
                                                 Text(
                                                     text = "${resp.statusCode}",
                                                     fontWeight = FontWeight.Bold,
                                                     fontSize = 12.sp,
-                                                    color = if (resp.statusCode in 200..299) Color(0xFF15803D) else Color(0xFFB91C1C),
+                                                    color = respBadgeFg,
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                 )
                                             }
@@ -673,6 +693,33 @@ private fun RepeaterItemContent(
                                             fontWeight = FontWeight.Medium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        if (!resp.contentEncoding.isNullOrBlank()) {
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Surface(
+                                                color = if (resp.isBodyDecoded) {
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.errorContainer
+                                                },
+                                                shape = RoundedCornerShape(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (resp.isBodyDecoded) {
+                                                        "${resp.contentEncoding} • decoded"
+                                                    } else {
+                                                        "${resp.contentEncoding} • raw"
+                                                    },
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (resp.isBodyDecoded) {
+                                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onErrorContainer
+                                                    },
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
                                     }
 
                                     TextButton(
@@ -739,6 +786,22 @@ private fun RepeaterItemContent(
                             color = MaterialTheme.colorScheme.primary
                         )
 
+                        if (resp.decodingError != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(4.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "⚠️ Content-Encoding decode failed (${resp.decodingError}); showing raw wire bytes.",
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(8.dp)
+                                )
+                            }
+                        }
+
                         if (resp.isBodyTruncated) {
                             Surface(
                                 color = Color(0xFFFEF3C7),
@@ -762,28 +825,82 @@ private fun RepeaterItemContent(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         } else if (resp.isBinary) {
+                            var showHexPreview by remember(resp.body) { mutableStateOf(false) }
+                            val hexPreviewLimit = 4096
+                            val hexPreviewText = remember(resp.body, showHexPreview) {
+                                if (showHexPreview) formatHexDump(resp.body, hexPreviewLimit) else ""
+                            }
+
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_proxy_server),
-                                        contentDescription = null,
-                                        tint = Outline,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = resp.binarySummary,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_proxy_server),
+                                                contentDescription = null,
+                                                tint = Outline,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Text(
+                                                text = resp.binarySummary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { showHexPreview = !showHexPreview },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(if (showHexPreview) "Hide Hex" else "Show Hex", fontSize = 11.sp)
+                                        }
+                                    }
+
+                                    if (showHexPreview) {
+                                        if (resp.body.size > hexPreviewLimit) {
+                                            Text(
+                                                text = "Showing first $hexPreviewLimit of ${resp.body.size} bytes",
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surface,
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            SelectionContainer {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .heightIn(min = 60.dp, max = 320.dp)
+                                                        .verticalScroll(rememberScrollState())
+                                                        .horizontalScroll(rememberScrollState())
+                                                        .padding(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = hexPreviewText,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 15.sp,
+                                                        color = MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -889,4 +1006,32 @@ private fun isBinaryData(bytes: ByteArray): Boolean {
         }
     }
     return controlByteCount > (sampleLength / 10)
+}
+
+internal fun formatHexDump(bytes: ByteArray, maxBytes: Int = 4096): String {
+    val limit = minOf(bytes.size, maxBytes)
+    if (limit == 0) return ""
+    val sb = StringBuilder()
+    var offset = 0
+    while (offset < limit) {
+        sb.append(String.format("%08x  ", offset))
+        val lineEnd = minOf(offset + 16, limit)
+        for (i in 0 until 16) {
+            if (i == 8) sb.append(' ')
+            if (offset + i < lineEnd) {
+                sb.append(String.format("%02x ", bytes[offset + i].toInt() and 0xFF))
+            } else {
+                sb.append("   ")
+            }
+        }
+        sb.append(" |")
+        for (i in offset until lineEnd) {
+            val b = bytes[i].toInt() and 0xFF
+            sb.append(if (b in 32..126) b.toChar() else '.')
+        }
+        sb.append('|')
+        offset += 16
+        if (offset < limit) sb.append('\n')
+    }
+    return sb.toString()
 }

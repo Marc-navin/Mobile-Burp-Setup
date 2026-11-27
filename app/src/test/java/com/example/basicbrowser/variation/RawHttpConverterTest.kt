@@ -146,4 +146,20 @@ class RawHttpConverterTest {
         val expected = "POST /api HTTP/1.1\r\nHost: example.com\r\nX-Custom: CUSTOM_TOKEN\r\n\r\n{\"id\":999,\"name\":\"superadmin\"}"
         assertEquals(expected, substituted)
     }
+
+    @Test
+    fun testAutoDetectMarkersPreservesCrlf_andMultipartRestoresCrlf() {
+        val rawCrlf = "GET /api?id=100 HTTP/1.1\r\nHost: example.com\r\nCookie: sid=xyz\r\n\r\n"
+        val marked = RawHttpConverter.autoDetectMarkers(rawCrlf)
+        assertTrue("autoDetectMarkers should preserve CRLF in headers", marked.contains("HTTP/1.1\r\nHost: example.com\r\nCookie: "))
+
+        // Compose OutlinedTextField normalizes \r\n to \n; parseRawHttp should restore \r\n for multipart/form-data
+        val editedMultipart = "POST /upload HTTP/1.1\nHost: example.com\nContent-Type: multipart/form-data; boundary=BOUND\n\n" +
+            "--BOUND\nContent-Disposition: form-data; name=\"user\"\n\n§alice§\n--BOUND--\n"
+        val parsed = RawHttpConverter.parseRawHttp(editedMultipart, defaultScheme = "https", defaultPort = 443)
+        assertTrue(parsed.isValid)
+        val bodyStr = String(parsed.body!!, StandardCharsets.UTF_8)
+        assertTrue("Multipart body should use CRLF delimiters", bodyStr.contains("--BOUND\r\nContent-Disposition:"))
+        assertTrue("Multipart closing boundary should use CRLF", bodyStr.contains("\r\n--BOUND--\r\n"))
+    }
 }

@@ -7,6 +7,8 @@ import com.example.basicbrowser.variation.model.InsertionPoint
 import com.example.basicbrowser.variation.model.MarkerLocation
 import com.example.basicbrowser.variation.model.VariationConfig
 import com.example.basicbrowser.variation.model.VariationSubstitution
+import java.net.URI
+import java.net.URL
 import java.nio.charset.StandardCharsets
 
 /**
@@ -153,26 +155,95 @@ object IntruderRequestGenerator {
         }
     }
 
+    private data class TargetDefaults(
+        val scheme: String?,
+        val port: Int?,
+        val host: String?
+    )
+
+    private fun resolveTargetDefaults(baseRequest: HttpRequestData): TargetDefaults {
+        val rawUrl = baseRequest.url.trim()
+        if (rawUrl.isEmpty()) return TargetDefaults(null, null, null)
+
+        val stripped = rawUrl.replace(MARKER, "")
+        val withScheme = if (!stripped.startsWith("http://", ignoreCase = true) &&
+            !stripped.startsWith("https://", ignoreCase = true)
+        ) {
+            return TargetDefaults(null, null, null)
+        } else {
+            stripped
+        }
+
+        return try {
+            val uri = try {
+                val u = URI(withScheme)
+                if (u.host == null) {
+                    val url = URL(withScheme)
+                    URI(url.protocol, url.userInfo, url.host, url.port, url.path, url.query, url.ref)
+                } else {
+                    u
+                }
+            } catch (_: Exception) {
+                val url = URL(withScheme)
+                URI(url.protocol, url.userInfo, url.host, url.port, url.path, url.query, url.ref)
+            }
+            val scheme = uri.scheme?.lowercase()
+            val host = uri.host
+            val port = if (uri.port != -1) {
+                uri.port
+            } else when (scheme) {
+                "https" -> 443
+                "http" -> 80
+                else -> null
+            }
+            TargetDefaults(scheme, port, host)
+        } catch (_: Exception) {
+            TargetDefaults(null, null, null)
+        }
+    }
+
+    /**
+     * Resolves insertion points consistently from either [rawTemplate] (when non-null)
+     * or structured [baseRequest].
+     */
+    fun extractInsertionPoints(baseRequest: HttpRequestData, rawTemplate: String?): List<InsertionPoint> {
+        if (rawTemplate == null) return parseInsertionPoints(baseRequest)
+
+        val markerResult = RawHttpConverter.validateMarkers(rawTemplate)
+        val firstLineEnd = rawTemplate.indexOf('\n').let { if (it == -1) rawTemplate.length else it }
+        val crlfHeaderEnd = rawTemplate.indexOf("\r\n\r\n")
+        val lfHeaderEnd = rawTemplate.indexOf("\n\n")
+        val headerEnd = when {
+            crlfHeaderEnd != -1 && lfHeaderEnd != -1 -> minOf(crlfHeaderEnd, lfHeaderEnd)
+            crlfHeaderEnd != -1 -> crlfHeaderEnd
+            lfHeaderEnd != -1 -> lfHeaderEnd
+            else -> rawTemplate.length
+        }
+
+        return markerResult.positions.map { mp ->
+            val location = when {
+                mp.rawStartIndex < firstLineEnd -> MarkerLocation.URL
+                mp.rawStartIndex < headerEnd -> MarkerLocation.HEADER
+                else -> MarkerLocation.BODY
+            }
+            InsertionPoint(
+                id = mp.id,
+                index = mp.index,
+                location = location,
+                baselineValue = mp.baselineValue,
+                description = "Position #${mp.index + 1} (${mp.contextSnippet})"
+            )
+        }
+    }
+
     /**
      * Generates the complete, deterministic list of [GeneratedVariationRequest]s.
      *
      * Enforces the 500-request safety limit unless explicitly confirmed or configured. Never silently truncates requests.
      */
     fun generateRequests(config: VariationConfig): List<GeneratedVariationRequest> {
-        val insertionPoints = if (config.rawTemplate != null) {
-            val markerResult = RawHttpConverter.validateMarkers(config.rawTemplate)
-            markerResult.positions.map { mp ->
-                InsertionPoint(
-                    id = mp.id,
-                    index = mp.index,
-                    location = MarkerLocation.BODY,
-                    baselineValue = mp.baselineValue,
-                    description = "Position #${mp.index + 1} (${mp.contextSnippet})"
-                )
-            }
-        } else {
-            parseInsertionPoints(config.baseRequest)
-        }
+        val targetDefaults = resolveTargetDefaults(config.baseRequest)
+        val insertionPoints = extractInsertionPoints(config.baseRequest, config.rawTemplate)
 
         if (insertionPoints.isEmpty()) {
             if ((config.attackType == AttackType.SNIPER || config.attackType == AttackType.BATTERING_RAM) && config.getSinglePayloadSet().isNotEmpty()) {
@@ -220,16 +291,43 @@ object IntruderRequestGenerator {
         }
 
         val generated = when (config.attackType) {
-            AttackType.SNIPER -> generateSniperRequests(config.baseRequest, insertionPoints, singleSet, config.rawTemplate)
-            AttackType.BATTERING_RAM -> generateBatteringRamRequests(config.baseRequest, insertionPoints, singleSet, config.rawTemplate)
-            AttackType.PITCHFORK -> generatePitchforkRequests(config.baseRequest, insertionPoints, multiSets, config.rawTemplate)
-            AttackType.CLUSTER_BOMB -> generateClusterBombRequests(config.baseRequest, insertionPoints, multiSets, config.rawTemplate)
+            AttackType.SNIPER -> generateSniperRequests(config.baseRequest, insertionPoints, singleSet, config.rawTemplate, targetDefaults)
+            AttackType.BATTERING_RAM -> generateBatteringRamRequests(config.baseRequest, insertionPoints, singleSet, config.rawTemplate, targetDefaults)
+            AttackType.PITCHFORK -> generatePitchforkRequests(config.baseRequest, insertionPoints, multiSets, config.rawTemplate, targetDefaults)
+            AttackType.CLUSTER_BOMB -> generateClusterBombRequests(config.baseRequest, insertionPoints, multiSets, config.rawTemplate, targetDefaults)
         }
 
         return if (config.maxRequestsOverride != null && config.maxRequestsOverride < generated.size) {
             generated.take(config.maxRequestsOverride)
         } else {
             generated
+        }
+    }
+
+    private fun resolveSubstitutedRequest(
+        baseRequest: HttpRequestData,
+        rawTemplate: String?,
+        values: List<String>,
+        targetDefaults: TargetDefaults
+    ): Pair<HttpRequestData, String> {
+        return if (rawTemplate != null) {
+            val subRaw = RawHttpConverter.substituteRawMarkers(rawTemplate, values)
+            val parsed = RawHttpConverter.parseRawHttp(
+                rawText = subRaw,
+                defaultScheme = targetDefaults.scheme,
+                defaultPort = targetDefaults.port,
+                defaultHost = targetDefaults.host
+            )
+            val requestData = if (parsed.isValid) {
+                RawHttpConverter.toHttpRequestData(parsed)
+            } else {
+                substituteValues(baseRequest, values)
+            }
+            requestData to subRaw
+        } else {
+            val requestData = substituteValues(baseRequest, values)
+            val rawText = RawHttpConverter.serializeToRawHttp(requestData)
+            requestData to rawText
         }
     }
 
@@ -240,7 +338,8 @@ object IntruderRequestGenerator {
         baseRequest: HttpRequestData,
         insertionPoints: List<InsertionPoint>,
         payloads: List<String>,
-        rawTemplate: String? = null
+        rawTemplate: String? = null,
+        targetDefaults: TargetDefaults = resolveTargetDefaults(baseRequest)
     ): List<GeneratedVariationRequest> {
         require(payloads.isNotEmpty()) { "Sniper attack requires at least one payload." }
         val total = insertionPoints.size * payloads.size
@@ -253,13 +352,12 @@ object IntruderRequestGenerator {
                     if (ip.index == activeIp.index) payload else ip.baselineValue
                 }
 
-                val substitutedRequest = if (rawTemplate != null) {
-                    val subRaw = RawHttpConverter.substituteRawMarkers(rawTemplate, values)
-                    val parsed = RawHttpConverter.parseRawHttp(subRaw)
-                    if (parsed.isValid) RawHttpConverter.toHttpRequestData(parsed) else substituteValues(baseRequest, values)
-                } else {
-                    substituteValues(baseRequest, values)
-                }
+                val (substitutedRequest, rawReq) = resolveSubstitutedRequest(
+                    baseRequest = baseRequest,
+                    rawTemplate = rawTemplate,
+                    values = values,
+                    targetDefaults = targetDefaults
+                )
 
                 val summary = if (insertionPoints.size > 1) {
                     "${VariationSubstitution.truncateForDisplay(payload, 30)} (Pos #${activeIp.index + 1})"
@@ -270,11 +368,6 @@ object IntruderRequestGenerator {
                 val posMap = insertionPoints.associate { ip ->
                     val v = if (ip.index == activeIp.index) payload else "${ip.baselineValue} (baseline)"
                     ip.description to v
-                }
-                val rawReq = if (rawTemplate != null) {
-                    RawHttpConverter.substituteRawMarkers(rawTemplate, values)
-                } else {
-                    RawHttpConverter.serializeToRawHttp(substitutedRequest)
                 }
 
                 requests.add(
@@ -304,7 +397,8 @@ object IntruderRequestGenerator {
         baseRequest: HttpRequestData,
         insertionPoints: List<InsertionPoint>,
         payloads: List<String>,
-        rawTemplate: String? = null
+        rawTemplate: String? = null,
+        targetDefaults: TargetDefaults = resolveTargetDefaults(baseRequest)
     ): List<GeneratedVariationRequest> {
         require(payloads.isNotEmpty()) { "Battering Ram attack requires at least one payload." }
         val requests = ArrayList<GeneratedVariationRequest>(payloads.size)
@@ -313,23 +407,17 @@ object IntruderRequestGenerator {
         for (payload in payloads) {
             val values = insertionPoints.map { payload }
 
-            val substitutedRequest = if (rawTemplate != null) {
-                val subRaw = RawHttpConverter.substituteRawMarkers(rawTemplate, values)
-                val parsed = RawHttpConverter.parseRawHttp(subRaw)
-                if (parsed.isValid) RawHttpConverter.toHttpRequestData(parsed) else substituteValues(baseRequest, values)
-            } else {
-                substituteValues(baseRequest, values)
-            }
+            val (substitutedRequest, rawReq) = resolveSubstitutedRequest(
+                baseRequest = baseRequest,
+                rawTemplate = rawTemplate,
+                values = values,
+                targetDefaults = targetDefaults
+            )
 
             val summary = VariationSubstitution.truncateForDisplay(payload, 40)
 
             val posMap = insertionPoints.associate { ip ->
                 ip.description to payload
-            }
-            val rawReq = if (rawTemplate != null) {
-                RawHttpConverter.substituteRawMarkers(rawTemplate, values)
-            } else {
-                RawHttpConverter.serializeToRawHttp(substitutedRequest)
             }
 
             requests.add(
@@ -357,7 +445,8 @@ object IntruderRequestGenerator {
         baseRequest: HttpRequestData,
         insertionPoints: List<InsertionPoint>,
         payloadMap: Map<String, List<String>>,
-        rawTemplate: String? = null
+        rawTemplate: String? = null,
+        targetDefaults: TargetDefaults = resolveTargetDefaults(baseRequest)
     ): List<GeneratedVariationRequest> {
         val lists = insertionPoints.map { ip ->
             val pList = payloadMap[ip.id].orEmpty()
@@ -376,13 +465,12 @@ object IntruderRequestGenerator {
         for (i in 0 until minLen) {
             val values = lists.map { it[i] }
 
-            val substitutedRequest = if (rawTemplate != null) {
-                val subRaw = RawHttpConverter.substituteRawMarkers(rawTemplate, values)
-                val parsed = RawHttpConverter.parseRawHttp(subRaw)
-                if (parsed.isValid) RawHttpConverter.toHttpRequestData(parsed) else substituteValues(baseRequest, values)
-            } else {
-                substituteValues(baseRequest, values)
-            }
+            val (substitutedRequest, rawReq) = resolveSubstitutedRequest(
+                baseRequest = baseRequest,
+                rawTemplate = rawTemplate,
+                values = values,
+                targetDefaults = targetDefaults
+            )
 
             val summary = values.joinToString(" / ") {
                 VariationSubstitution.truncateForDisplay(it, 15)
@@ -391,11 +479,6 @@ object IntruderRequestGenerator {
             val posMap = insertionPoints.mapIndexed { idx, ip ->
                 ip.description to values[idx]
             }.toMap()
-            val rawReq = if (rawTemplate != null) {
-                RawHttpConverter.substituteRawMarkers(rawTemplate, values)
-            } else {
-                RawHttpConverter.serializeToRawHttp(substitutedRequest)
-            }
 
             requests.add(
                 GeneratedVariationRequest(
@@ -424,7 +507,8 @@ object IntruderRequestGenerator {
         baseRequest: HttpRequestData,
         insertionPoints: List<InsertionPoint>,
         payloadMap: Map<String, List<String>>,
-        rawTemplate: String? = null
+        rawTemplate: String? = null,
+        targetDefaults: TargetDefaults = resolveTargetDefaults(baseRequest)
     ): List<GeneratedVariationRequest> {
         val lists = insertionPoints.map { ip ->
             val pList = payloadMap[ip.id].orEmpty()
@@ -439,13 +523,12 @@ object IntruderRequestGenerator {
         var reqIndex = 1
 
         for (tuple in combinations) {
-            val substitutedRequest = if (rawTemplate != null) {
-                val subRaw = RawHttpConverter.substituteRawMarkers(rawTemplate, tuple)
-                val parsed = RawHttpConverter.parseRawHttp(subRaw)
-                if (parsed.isValid) RawHttpConverter.toHttpRequestData(parsed) else substituteValues(baseRequest, tuple)
-            } else {
-                substituteValues(baseRequest, tuple)
-            }
+            val (substitutedRequest, rawReq) = resolveSubstitutedRequest(
+                baseRequest = baseRequest,
+                rawTemplate = rawTemplate,
+                values = tuple,
+                targetDefaults = targetDefaults
+            )
 
             val summary = tuple.joinToString(" / ") {
                 VariationSubstitution.truncateForDisplay(it, 15)
@@ -454,11 +537,6 @@ object IntruderRequestGenerator {
             val posMap = insertionPoints.mapIndexed { idx, ip ->
                 ip.description to tuple[idx]
             }.toMap()
-            val rawReq = if (rawTemplate != null) {
-                RawHttpConverter.substituteRawMarkers(rawTemplate, tuple)
-            } else {
-                RawHttpConverter.serializeToRawHttp(substitutedRequest)
-            }
 
             requests.add(
                 GeneratedVariationRequest(

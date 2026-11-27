@@ -17,7 +17,10 @@ data class VariationResult(
     val attackType: AttackType = AttackType.SNIPER,
     val positionPayloads: Map<String, String> = emptyMap(),
     val rawRequestText: String? = null,
-    val activeInsertionPoint: InsertionPoint? = null
+    val activeInsertionPoint: InsertionPoint? = null,
+    val statusLine: String? = null,
+    val location: String? = null,
+    val responseHeaders: List<String> = emptyList()
 ) {
     val displayPayload: String
         get() = VariationSubstitution.truncateForDisplay(

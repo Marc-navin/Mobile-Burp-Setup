@@ -154,20 +154,7 @@ data class VariationConfig(
 
         val path = if (uri.rawPath.isNullOrEmpty()) "/" else uri.rawPath
 
-        val insertionPoints = if (rawTemplate != null) {
-            val markerResult = RawHttpConverter.validateMarkers(rawTemplate)
-            markerResult.positions.map { mp ->
-                InsertionPoint(
-                    id = mp.id,
-                    index = mp.index,
-                    location = MarkerLocation.BODY,
-                    baselineValue = mp.baselineValue,
-                    description = "Position #${mp.index + 1} (${mp.contextSnippet})"
-                )
-            }
-        } else {
-            IntruderRequestGenerator.parseInsertionPoints(baseRequest)
-        }
+        val insertionPoints = IntruderRequestGenerator.extractInsertionPoints(baseRequest, rawTemplate)
 
         val singleSet = getSinglePayloadSet()
         val multiSets = getMultiPayloadSets()

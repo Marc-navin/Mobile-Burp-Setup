@@ -1,6 +1,7 @@
 package com.example.basicbrowser.repeater.engine
 
 import android.util.Log
+import com.example.basicbrowser.proxy.encoding.ContentEncodingCodec
 import com.example.basicbrowser.proxy.intercept.HttpRequestData
 import com.example.basicbrowser.repeater.model.RepeaterResponse
 import java.io.BufferedInputStream
@@ -86,7 +87,7 @@ class RepeaterEngine {
             val port = parsedDestination.port
             val relativePath = parsedDestination.pathAndQuery
 
-            // 2. Normalize headers and framing
+            // 2. Normalize headers and framing (enforce Connection: close for single-shot Repeater requests)
             val normalizedHeaders = normalizeRequestHeaders(
                 rawHeaders = request.headers,
                 host = host,
@@ -94,7 +95,7 @@ class RepeaterEngine {
                 scheme = parsedDestination.scheme,
                 body = request.body,
                 method = request.method
-            )
+            ).filterNot { it.startsWith("Connection:", ignoreCase = true) } + "Connection: close"
 
             // 3. Connect to destination
             val baseSocket = Socket()
@@ -189,12 +190,13 @@ class RepeaterEngine {
                 statusCode != 204 && statusCode != 304 && !request.method.equals("HEAD", ignoreCase = true)
 
             if (hasBody) {
-                if (responseContentLength > 0) {
-                    val result = readFixedLengthBody(socketIn, responseContentLength, bodyStream)
+                // RFC 9112 §6.3: Transfer-Encoding takes precedence over Content-Length
+                if (isChunked) {
+                    val result = readChunkedBody(socketIn, bodyStream)
                     totalBodyBytesRead = result.totalBytesRead
                     bodyTruncated = result.isTruncated
-                } else if (isChunked) {
-                    val result = readChunkedBody(socketIn, bodyStream)
+                } else if (responseContentLength > 0) {
+                    val result = readFixedLengthBody(socketIn, responseContentLength, bodyStream)
                     totalBodyBytesRead = result.totalBytesRead
                     bodyTruncated = result.isTruncated
                 } else {
@@ -206,19 +208,53 @@ class RepeaterEngine {
 
             val capturedBody = bodyStream.toByteArray()
             val elapsedTimeMs = System.currentTimeMillis() - startTime
-            val isBinary = if (capturedBody.isNotEmpty()) isBinaryPayload(capturedBody, responseHeaders) else false
-            val binarySummary = if (isBinary) analyzeBinarySummary(capturedBody, responseHeaders) else ""
+
+            val decodedInspection = if (capturedBody.isNotEmpty()) {
+                ContentEncodingCodec.decodeForInspection(
+                    encodedBytes = capturedBody,
+                    headers = responseHeaders,
+                    sourceTruncated = bodyTruncated,
+                    maxDecodedSize = MAX_CAPTURE_SIZE
+                )
+            } else {
+                null
+            }
+
+            val finalBody: ByteArray? = when {
+                decodedInspection != null && decodedInspection.isEncoded && decodedInspection.isDecoded ->
+                    decodedInspection.decodedBytes
+                capturedBody.isNotEmpty() -> capturedBody
+                else -> null
+            }
+            val finalTruncated = bodyTruncated || (decodedInspection?.isTruncated == true)
+            val contentEncoding = decodedInspection?.encodingLabel
+            val isBodyDecoded = decodedInspection?.let { it.isEncoded && it.isDecoded } ?: false
+            val decodingError = decodedInspection?.error
+
+            val isBinary = if (finalBody != null && finalBody.isNotEmpty()) {
+                isBinaryPayload(finalBody, responseHeaders)
+            } else {
+                false
+            }
+            val binarySummary = if (isBinary && finalBody != null) {
+                analyzeBinarySummary(finalBody, responseHeaders)
+            } else {
+                ""
+            }
 
             return RepeaterResponse(
                 statusCode = statusCode,
                 statusLine = statusLine,
                 headers = responseHeaders,
-                body = if (capturedBody.isNotEmpty()) capturedBody else null,
-                isBodyTruncated = bodyTruncated,
+                body = finalBody,
+                isBodyTruncated = finalTruncated,
                 elapsedTimeMs = elapsedTimeMs,
                 responseSizeBytes = totalBodyBytesRead,
                 isBinary = isBinary,
-                binarySummary = binarySummary
+                binarySummary = binarySummary,
+                contentEncoding = contentEncoding,
+                isBodyDecoded = isBodyDecoded,
+                decodingError = decodingError
             )
 
         } finally {

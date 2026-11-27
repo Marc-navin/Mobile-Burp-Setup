@@ -40,6 +40,22 @@ import com.example.basicbrowser.util.ResponseLinkExtractor
 import com.example.basicbrowser.variation.data.VariationRepository
 import java.net.URI
 
+private val HTTP_REQUEST_LINE_REGEX = Regex("^[A-Z]+\\s+\\S+\\s+HTTP/\\d+\\.\\d+$", RegexOption.IGNORE_CASE)
+
+/**
+ * Drops a leading HTTP request line (e.g. `POST /login HTTP/1.1` from history items)
+ * while preserving all real header lines, including headers whose values contain `"HTTP/1."`.
+ */
+internal fun sanitizeRequestHeaders(requestHeaders: List<String>): List<String> {
+    if (requestHeaders.isEmpty()) return emptyList()
+    val first = requestHeaders.first().trim()
+    val startsWithRequestLine = HTTP_REQUEST_LINE_REGEX.matches(first) ||
+        first.startsWith("HTTP/", ignoreCase = true) ||
+        (!first.contains(':') && first.contains("HTTP/", ignoreCase = true))
+    val withoutRequestLine = if (startsWithRequestLine) requestHeaders.drop(1) else requestHeaders
+    return withoutRequestLine.filter { it.isNotBlank() }
+}
+
 /**
  * Context menu bottom sheet inspired by Burp Suite's desktop context menus.
  * Operates strictly on the exact selected request ID.
@@ -88,7 +104,7 @@ fun RequestContextBottomSheet(
             method = method,
             url = url,
             httpVersion = "HTTP/1.1",
-            headers = requestHeaders.filterNot { it.startsWith("HTTP/") || it.contains("HTTP/1.") },
+            headers = sanitizeRequestHeaders(requestHeaders),
             body = requestBody
         )
     }

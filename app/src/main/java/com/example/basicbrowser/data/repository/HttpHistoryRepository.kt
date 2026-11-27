@@ -1,13 +1,14 @@
 package com.example.basicbrowser.data.repository
 
 import com.example.basicbrowser.data.model.HttpHistoryItem
+import com.example.basicbrowser.proxy.ProxyResourceManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 
 class HttpHistoryRepository internal constructor(
-    var maxEntries: Int = DEFAULT_MAX_ENTRIES
+    var maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    var maxTotalBodyBytes: Long = DEFAULT_MAX_TOTAL_BODY_BYTES
 ) {
 
     private val items = ArrayList<HttpHistoryItem>()
@@ -21,7 +22,11 @@ class HttpHistoryRepository internal constructor(
      */
     fun setTempFilesDir(dir: java.io.File?) {
         tempFilesDir = dir
+        ProxyResourceManager.tempDir = dir
         cleanAllTempFiles()
+        if (dir != null) {
+            ProxyResourceManager.cleanupOrphanedTempFiles(listOf(dir))
+        }
     }
 
     /**
@@ -43,6 +48,25 @@ class HttpHistoryRepository internal constructor(
         }
     }
 
+    /**
+     * Updates the aggregate in-memory body byte budget across all retained history entries.
+     * Oldest entries have their body payloads trimmed (preserving headers/metadata) until
+     * total body bytes are within [limitBytes].
+     */
+    @Synchronized
+    fun setMaxTotalBodyBytesLimit(limitBytes: Long) {
+        require(limitBytes >= 0L) { "limitBytes must be >= 0" }
+        maxTotalBodyBytes = limitBytes
+        if (enforceMemoryBudgetLocked(protectedId = null)) {
+            _history.value = items.toList()
+        }
+    }
+
+    @Synchronized
+    fun getTotalBodyBytes(): Long {
+        return items.sumOf { itemBodySize(it) }
+    }
+
     @Synchronized
     fun addOrUpdate(item: HttpHistoryItem) {
         val index = items.indexOfFirst { it.id == item.id }
@@ -61,7 +85,58 @@ class HttpHistoryRepository internal constructor(
                 cleanupEvictedItem(evicted)
             }
         }
+        enforceMemoryBudgetLocked(protectedId = item.id)
         _history.value = items.toList()
+    }
+
+    private fun itemBodySize(item: HttpHistoryItem): Long {
+        return (item.requestBody?.size?.toLong() ?: 0L) + (item.responseBody?.size?.toLong() ?: 0L)
+    }
+
+    private fun enforceMemoryBudgetLocked(protectedId: String?): Boolean {
+        var total = items.sumOf { itemBodySize(it) }
+        if (total <= maxTotalBodyBytes) return false
+
+        var changed = false
+        // First pass: trim oldest entries other than protectedId, keeping headers & metadata intact
+        for (i in items.indices.reversed()) {
+            if (total <= maxTotalBodyBytes) break
+            val cur = items[i]
+            if (cur.id == protectedId) continue
+            val size = itemBodySize(cur)
+            if (size > 0L || cur.multipartData != null) {
+                items[i] = cur.copy(
+                    requestBody = null,
+                    requestBodyTruncated = cur.requestBodyTruncated || (cur.requestBody != null),
+                    responseBody = null,
+                    responseBodyTruncated = cur.responseBodyTruncated || (cur.responseBody != null),
+                    multipartData = null
+                )
+                cleanupEvictedItem(cur)
+                total -= size
+                changed = true
+            }
+        }
+        // Second pass: if a single newly added item itself exceeds budget, trim it too
+        if (total > maxTotalBodyBytes && protectedId != null) {
+            val idx = items.indexOfFirst { it.id == protectedId }
+            if (idx >= 0) {
+                val cur = items[idx]
+                val size = itemBodySize(cur)
+                if (size > 0L || cur.multipartData != null) {
+                    items[idx] = cur.copy(
+                        requestBody = null,
+                        requestBodyTruncated = cur.requestBodyTruncated || (cur.requestBody != null),
+                        responseBody = null,
+                        responseBodyTruncated = cur.responseBodyTruncated || (cur.responseBody != null),
+                        multipartData = null
+                    )
+                    cleanupEvictedItem(cur)
+                    changed = true
+                }
+            }
+        }
+        return changed
     }
 
     @Synchronized
@@ -122,6 +197,7 @@ class HttpHistoryRepository internal constructor(
 
     companion object {
         const val DEFAULT_MAX_ENTRIES = 200
+        const val DEFAULT_MAX_TOTAL_BODY_BYTES = 16L * 1024 * 1024 // 16 MB in-memory body budget
 
         @Volatile
         private var instance: HttpHistoryRepository? = null

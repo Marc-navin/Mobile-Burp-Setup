@@ -15,9 +15,11 @@ nav3Core = "1.0.1"
 lifecycleViewmodelNav3 = "2.10.0"
 androidxWebkit = "1.13.0"
 bouncycastle = "1.80"
+brotliDec = "0.1.2"
 
 [libraries]
 bouncycastle-pkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
+brotli-dec = { module = "org.brotli:dec", version.ref = "brotliDec" }
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidxCore" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidxActivity" }
 androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "androidxComposeBom" }

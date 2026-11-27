@@ -9,7 +9,10 @@ data class RepeaterResponse(
     val elapsedTimeMs: Long = 0L,
     val responseSizeBytes: Long = 0L,
     val isBinary: Boolean = false,
-    val binarySummary: String = ""
+    val binarySummary: String = "",
+    val contentEncoding: String? = null,
+    val isBodyDecoded: Boolean = false,
+    val decodingError: String? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -29,6 +32,9 @@ data class RepeaterResponse(
         if (responseSizeBytes != other.responseSizeBytes) return false
         if (isBinary != other.isBinary) return false
         if (binarySummary != other.binarySummary) return false
+        if (contentEncoding != other.contentEncoding) return false
+        if (isBodyDecoded != other.isBodyDecoded) return false
+        if (decodingError != other.decodingError) return false
 
         return true
     }
@@ -43,6 +49,9 @@ data class RepeaterResponse(
         result = 31 * result + responseSizeBytes.hashCode()
         result = 31 * result + isBinary.hashCode()
         result = 31 * result + binarySummary.hashCode()
+        result = 31 * result + (contentEncoding?.hashCode() ?: 0)
+        result = 31 * result + isBodyDecoded.hashCode()
+        result = 31 * result + (decodingError?.hashCode() ?: 0)
         return result
     }
 }

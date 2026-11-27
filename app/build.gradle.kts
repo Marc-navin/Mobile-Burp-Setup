@@ -93,4 +93,7 @@ dependencies {
 
   // Bouncy Castle (X.509 certificate generation for development CA)
   implementation(libs.bouncycastle.pkix)
+
+  // Brotli pure-Java decoder for HTTP Content-Encoding: br
+  implementation(libs.brotli.dec)
 }

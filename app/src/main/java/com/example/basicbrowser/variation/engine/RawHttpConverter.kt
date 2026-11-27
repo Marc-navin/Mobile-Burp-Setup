@@ -291,9 +291,18 @@ object RawHttpConverter {
         // 6. Path and Query
         val pathAndQuery = extractPathAndQuery(requestTarget)
 
-        // 7. Body
-        val bodyBytes = if (bodySection.isNotEmpty()) {
-            bodySection.toByteArray(StandardCharsets.UTF_8)
+        // 7. Body (restore CRLF delimiters for multipart/form-data edited in Compose text fields)
+        val isMultipartFormData = headers.any {
+            it.startsWith("Content-Type:", ignoreCase = true) &&
+                it.contains("multipart/form-data", ignoreCase = true)
+        }
+        val normalizedBody = if (isMultipartFormData && bodySection.contains('\n')) {
+            bodySection.replace("\r\n", "\n").replace("\n", "\r\n")
+        } else {
+            bodySection
+        }
+        val bodyBytes = if (normalizedBody.isNotEmpty()) {
+            normalizedBody.toByteArray(StandardCharsets.UTF_8)
         } else {
             null
         }
@@ -506,7 +515,7 @@ object RawHttpConverter {
             bodySection
         }
 
-        val markedHeaders = lines.joinToString("\n")
+        val markedHeaders = lines.joinToString(if (headerSection.contains("\r\n")) "\r\n" else "\n")
         return if (markedBody.isNotEmpty()) {
             "$markedHeaders$delimiter$markedBody"
         } else {
