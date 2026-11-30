@@ -91,6 +91,44 @@ class HttpContentEncodingTest {
         }
     }
 
+    /**
+     * Reads all HTTP request headers until the terminating blank line so the mock
+     * server never closes the socket with unread request bytes in the receive buffer
+     * (which causes Windows loopback TCP RSTs and flaky Connection reset errors).
+     */
+    private fun consumeRequestHeaders(sock: Socket) {
+        val input = sock.getInputStream()
+        val sb = StringBuilder()
+        while (true) {
+            val b = input.read()
+            if (b == -1) break
+            if (b == '\n'.code) {
+                val line = sb.toString().trimEnd('\r')
+                sb.setLength(0)
+                if (line.isEmpty()) break
+            } else {
+                sb.append(b.toChar())
+            }
+        }
+    }
+
+    /**
+     * Signals EOF on the server's write half and waits briefly for the proxy to
+     * finish reading and close its side before tearing down the socket.
+     */
+    private fun finishServerResponse(sock: Socket) {
+        try {
+            sock.shutdownOutput()
+        } catch (_: Exception) {}
+        try {
+            sock.soTimeout = 2000
+            val input = sock.getInputStream()
+            while (input.read() != -1) {
+                // drain until client closes
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun parseRawHttpResponse(data: ByteArray): Pair<List<String>, ByteArray> {
         val input = ByteArrayInputStream(data)
         val lines = mutableListOf<String>()
@@ -134,9 +172,7 @@ class HttpContentEncodingTest {
         val serverThread = Thread {
             try {
                 upstreamServer.accept().use { sock ->
-                    val ins = sock.getInputStream()
-                    val buf = ByteArray(1024)
-                    ins.read(buf)
+                    consumeRequestHeaders(sock)
                     val out = sock.getOutputStream()
                     val headers = "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: text/plain\r\n" +
@@ -147,7 +183,7 @@ class HttpContentEncodingTest {
                     out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                     out.write(expectedWireBody)
                     out.flush()
-                    try { ins.read() } catch (_: Exception) {}
+                    finishServerResponse(sock)
                 }
             } catch (_: Exception) {}
         }
@@ -156,7 +192,6 @@ class HttpContentEncodingTest {
         val clientOut = ByteArrayOutputStream()
         val req = "GET http://127.0.0.1:$port/gz-chunked HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
         HttpProxyHandler(createMockClient(req.toByteArray(StandardCharsets.US_ASCII), clientOut)).handle()
-        println("DEBUG-CHUNK: handle() done, clientOut size=${clientOut.size()}")
         serverThread.join(3000)
         upstreamServer.close()
 
@@ -184,7 +219,7 @@ class HttpContentEncodingTest {
         val port = upstreamServer.localPort
         val serverThread = Thread {
             upstreamServer.accept().use { sock ->
-                sock.getInputStream().read(ByteArray(1024))
+                consumeRequestHeaders(sock)
                 val out = sock.getOutputStream()
                 val headers = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: application/json\r\n" +
@@ -195,6 +230,7 @@ class HttpContentEncodingTest {
                 out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                 out.write(gzOriginal)
                 out.flush()
+                finishServerResponse(sock)
             }
         }
         serverThread.start()
@@ -255,7 +291,7 @@ class HttpContentEncodingTest {
         val port = upstreamServer.localPort
         val serverThread = Thread {
             upstreamServer.accept().use { sock ->
-                sock.getInputStream().read(ByteArray(1024))
+                consumeRequestHeaders(sock)
                 val out = sock.getOutputStream()
                 val headers = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: text/html\r\n" +
@@ -266,6 +302,7 @@ class HttpContentEncodingTest {
                 out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                 out.write(brOriginal)
                 out.flush()
+                finishServerResponse(sock)
             }
         }
         serverThread.start()
@@ -316,7 +353,7 @@ class HttpContentEncodingTest {
         val port = upstreamServer.localPort
         val serverThread = Thread {
             upstreamServer.accept().use { sock ->
-                sock.getInputStream().read(ByteArray(1024))
+                consumeRequestHeaders(sock)
                 val out = sock.getOutputStream()
                 val headers = "HTTP/1.1 200 OK\r\n" +
                     "Content-Encoding: gzip\r\n" +
@@ -325,6 +362,7 @@ class HttpContentEncodingTest {
                 out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                 out.write(corruptBytes)
                 out.flush()
+                finishServerResponse(sock)
             }
         }
         serverThread.start()
@@ -354,7 +392,7 @@ class HttpContentEncodingTest {
         val port1 = server1.localPort
         val thread1 = Thread {
             server1.accept().use { sock ->
-                sock.getInputStream().read(ByteArray(1024))
+                consumeRequestHeaders(sock)
                 val out = sock.getOutputStream()
                 val headers = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: text/plain\r\n" +
@@ -364,6 +402,7 @@ class HttpContentEncodingTest {
                 out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                 out.write(zlibBytes)
                 out.flush()
+                finishServerResponse(sock)
             }
         }
         thread1.start()
@@ -395,7 +434,7 @@ class HttpContentEncodingTest {
         val port2 = server2.localPort
         val thread2 = Thread {
             server2.accept().use { sock ->
-                sock.getInputStream().read(ByteArray(1024))
+                consumeRequestHeaders(sock)
                 val out = sock.getOutputStream()
                 val headers = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: text/plain\r\n" +
@@ -405,6 +444,7 @@ class HttpContentEncodingTest {
                 out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                 out.write(rawBytes)
                 out.flush()
+                finishServerResponse(sock)
             }
         }
         thread2.start()
@@ -465,7 +505,7 @@ class HttpContentEncodingTest {
                         written += len
                     }
                     out.flush()
-                    try { sock.getInputStream().read() } catch (_: Exception) {}
+                    finishServerResponse(sock)
                 }
             } catch (t: Throwable) {
                 serverError.set(t)
@@ -555,7 +595,7 @@ class HttpContentEncodingTest {
         val port = server.localPort
         val serverThread = Thread {
             server.accept().use { sock ->
-                sock.getInputStream().read(ByteArray(1024))
+                consumeRequestHeaders(sock)
                 val out = sock.getOutputStream()
                 val headers = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: application/json\r\n" +
@@ -566,6 +606,7 @@ class HttpContentEncodingTest {
                 out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                 out.write(gzOriginal)
                 out.flush()
+                finishServerResponse(sock)
             }
         }
         serverThread.start()

@@ -2,6 +2,7 @@ package com.example.basicbrowser.variation.ui
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -10,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -21,25 +23,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import com.example.basicbrowser.R
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.basicbrowser.proxy.intercept.HttpRequestData
+import com.example.basicbrowser.repeater.ui.formatHexDump
 import com.example.basicbrowser.variation.data.VariationRepository
 import com.example.basicbrowser.variation.engine.IntruderRequestGenerator
 import com.example.basicbrowser.variation.engine.RawHttpConverter
-import com.example.basicbrowser.variation.model.AttackType
-import com.example.basicbrowser.variation.model.InsertionPoint
-import com.example.basicbrowser.variation.model.MarkerLocation
-import com.example.basicbrowser.variation.model.TargetSummary
-import com.example.basicbrowser.variation.model.VariationConfig
-import com.example.basicbrowser.variation.model.VariationJobState
-import com.example.basicbrowser.variation.model.VariationResult
-import com.example.basicbrowser.variation.model.VariationSubstitution
+import com.example.basicbrowser.variation.model.*
 import java.nio.charset.StandardCharsets
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -83,6 +84,7 @@ fun VariationScreen(
     }
 
     var delayMs by remember { mutableLongStateOf(VariationConfig.DEFAULT_DELAY_MS) }
+    var includeBaselineRequest by remember { mutableStateOf(false) }
     var selectedTabIndex by remember { mutableIntStateOf(0) }
     val tabs = listOf("CONFIG", "RESULTS (${results.size})")
 
@@ -264,6 +266,8 @@ fun VariationScreen(
                         calculatedRequestCount = calculatedRequestCount,
                         delayMs = delayMs,
                         onDelayChange = { delayMs = it },
+                        includeBaselineRequest = includeBaselineRequest,
+                        onIncludeBaselineChange = { includeBaselineRequest = it },
                         isBusy = jobState is VariationJobState.Running || jobState is VariationJobState.Paused,
                         onPrepareRun = {
                             if (!parsedRaw.isValid) {
@@ -279,7 +283,8 @@ fun VariationScreen(
                                     batteringRamPayloads = parsedSniperPayloads,
                                     pitchforkPayloads = parsedClusterBombPayloads,
                                     delayMs = delayMs,
-                                    rawTemplate = rawHttpValue.text
+                                    rawTemplate = rawHttpValue.text,
+                                    includeBaselineRequest = includeBaselineRequest
                                 )
                                 repository.requestAuthorization(config)
                             } catch (e: Exception) {
@@ -296,7 +301,10 @@ fun VariationScreen(
                         onPause = { repository.pause() },
                         onResume = { repository.resume() },
                         onStop = { repository.stop() },
-                        onEditConfig = { selectedTabIndex = 0 }
+                        onEditConfig = { selectedTabIndex = 0 },
+                        onUpdateComment = { requestIndex, comment ->
+                            repository.updateComment(requestIndex, comment)
+                        }
                     )
                 }
             }
@@ -314,6 +322,7 @@ fun VariationScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ConfigTab(
     attackType: AttackType,
@@ -337,6 +346,8 @@ private fun ConfigTab(
     calculatedRequestCount: Int,
     delayMs: Long,
     onDelayChange: (Long) -> Unit,
+    includeBaselineRequest: Boolean,
+    onIncludeBaselineChange: (Boolean) -> Unit,
     isBusy: Boolean,
     onPrepareRun: () -> Unit
 ) {
@@ -349,7 +360,8 @@ private fun ConfigTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Attack Type Selection Card
+        // 1. Attack Type Selection Card (Burp-style dropdown)
+        var attackTypeMenuExpanded by remember { mutableStateOf(false) }
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
@@ -357,15 +369,90 @@ private fun ConfigTab(
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Attack Type", fontWeight = FontWeight.Bold, fontSize = 14.sp)
 
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AttackType.values().forEach { type ->
-                        FilterChip(
-                            selected = attackType == type,
-                            onClick = { onAttackTypeChange(type) },
-                            label = { Text(type.displayName, fontWeight = FontWeight.Bold) },
-                            modifier = Modifier.weight(1f),
-                            enabled = !isBusy
-                        )
+                ExposedDropdownMenuBox(
+                    expanded = attackTypeMenuExpanded,
+                    onExpandedChange = { if (!isBusy) attackTypeMenuExpanded = it },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (attackTypeMenuExpanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${attackType.displayName} attack",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isBusy) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (attackTypeMenuExpanded) "▴" else "▾",
+                                fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    ExposedDropdownMenu(
+                        expanded = attackTypeMenuExpanded,
+                        onDismissRequest = { attackTypeMenuExpanded = false },
+                        modifier = Modifier.background(Color(0xFF1F242B))
+                    ) {
+                        AttackType.values().forEachIndexed { index, type ->
+                            val isSelected = attackType == type
+                            DropdownMenuItem(
+                                text = {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "${type.displayName} attack",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                        Text(
+                                            text = type.description,
+                                            fontSize = 11.sp,
+                                            lineHeight = 15.sp,
+                                            color = if (isSelected) Color(0xFFDCEBFF) else Color(0xFF9CA3AF)
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    onAttackTypeChange(type)
+                                    attackTypeMenuExpanded = false
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (isSelected) Color(0xFF214A74) else Color.Transparent),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                            if (index < AttackType.values().lastIndex) {
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = Color(0xFF374151)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -383,40 +470,36 @@ private fun ConfigTab(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Raw HTTP Request Editor", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+
+                // Target Scheme & Port Row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Raw HTTP Request Editor", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-
-                    // Target Scheme & Port Row
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilterChip(
-                            selected = targetScheme.equals("https", ignoreCase = true),
-                            onClick = { onTargetSchemeChange("https") },
-                            label = { Text("HTTPS", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                            enabled = !isBusy
-                        )
-                        FilterChip(
-                            selected = targetScheme.equals("http", ignoreCase = true),
-                            onClick = { onTargetSchemeChange("http") },
-                            label = { Text("HTTP", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                            enabled = !isBusy
-                        )
-                        OutlinedTextField(
-                            value = targetPortText,
-                            onValueChange = onTargetPortTextChange,
-                            label = { Text("Port", fontSize = 10.sp) },
-                            modifier = Modifier.width(72.dp),
-                            singleLine = true,
-                            textStyle = LocalTextStyle.current.copy(fontSize = 11.sp, fontFamily = FontFamily.Monospace),
-                            enabled = !isBusy
-                        )
-                    }
+                    FilterChip(
+                        selected = targetScheme.equals("https", ignoreCase = true),
+                        onClick = { onTargetSchemeChange("https") },
+                        label = { Text("HTTPS", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1) },
+                        enabled = !isBusy
+                    )
+                    FilterChip(
+                        selected = targetScheme.equals("http", ignoreCase = true),
+                        onClick = { onTargetSchemeChange("http") },
+                        label = { Text("HTTP", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1) },
+                        enabled = !isBusy
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                    OutlinedTextField(
+                        value = targetPortText,
+                        onValueChange = onTargetPortTextChange,
+                        label = { Text("Port", fontSize = 10.sp) },
+                        modifier = Modifier.width(88.dp),
+                        singleLine = true,
+                        textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, fontFamily = FontFamily.Monospace),
+                        enabled = !isBusy
+                    )
                 }
 
                 // Marker Controls Toolbar
@@ -790,6 +873,30 @@ private fun ConfigTab(
                     )
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Include baseline request (Request 0)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = includeBaselineRequest,
+                        onCheckedChange = onIncludeBaselineChange,
+                        enabled = !isBusy
+                    )
+                }
+
+                val totalDisplayCount = if (includeBaselineRequest && calculatedRequestCount > 0) {
+                    calculatedRequestCount + 1
+                } else {
+                    calculatedRequestCount
+                }
+
                 // Automatic Request Count Status Badge
                 Surface(
                     color = when {
@@ -808,7 +915,7 @@ private fun ConfigTab(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "$calculatedRequestCount / ${VariationConfig.HARD_CAP_MAX_REQUESTS} max",
+                                text = "$totalDisplayCount / ${VariationConfig.HARD_CAP_MAX_REQUESTS} max",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = when {
@@ -832,8 +939,9 @@ private fun ConfigTab(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         } else {
+                            val baselineNote = if (includeBaselineRequest) " + Request 0 baseline" else ""
                             Text(
-                                text = "✓ Ready to run $calculatedRequestCount requests (${attackType.displayName} mode, single worker).",
+                                text = "✓ Ready to run $totalDisplayCount requests (${attackType.displayName} mode$baselineNote, single worker).",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -845,6 +953,7 @@ private fun ConfigTab(
 
         // Action Button: Prepare & Confirm Run
         val isExecutionPermitted = !isBusy && validationErrors.isEmpty() && calculatedRequestCount in 1..VariationConfig.HARD_CAP_MAX_REQUESTS
+        val totalButtonCount = if (includeBaselineRequest && calculatedRequestCount > 0) calculatedRequestCount + 1 else calculatedRequestCount
         Button(
             onClick = onPrepareRun,
             modifier = Modifier
@@ -854,7 +963,7 @@ private fun ConfigTab(
         ) {
             Text(
                 text = if (isExecutionPermitted) {
-                    "Prepare & Confirm Run ($calculatedRequestCount reqs)"
+                    "Prepare & Confirm Run ($totalButtonCount reqs)"
                 } else if (validationErrors.isNotEmpty()) {
                     "Cannot Run (Fix Syntax Errors)"
                 } else {
@@ -875,9 +984,29 @@ private fun ResultsTab(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onStop: () -> Unit,
-    onEditConfig: () -> Unit
+    onEditConfig: () -> Unit,
+    onUpdateComment: (Int, String) -> Unit
 ) {
-    var selectedResult by remember { mutableStateOf<VariationResult?>(null) }
+    var selectedResultIndex by remember { mutableStateOf<Int?>(null) }
+    var columnVisibility by remember { mutableStateOf(VariationTableVisibilityState()) }
+    var showColumnMenu by remember { mutableStateOf(false) }
+    var sortState by remember { mutableStateOf(TableSortState()) }
+    var viewFilter by remember { mutableStateOf(VariationTableFilter()) }
+    var showFilterDialog by remember { mutableStateOf(false) }
+
+    val payloadColCount = remember(results) { calculatePayloadColumnCount(results) }
+    val allColumnKeys = remember(payloadColCount) { buildAllTableColumnKeys(payloadColCount) }
+    val visibleColumnKeys = remember(allColumnKeys, columnVisibility) {
+        allColumnKeys.filter { columnVisibility.isVisible(it) }
+    }
+    val filteredResults = remember(results, viewFilter) {
+        filterVariationResults(results, viewFilter)
+    }
+    val sortedResults = remember(filteredResults, sortState) {
+        sortVariationResults(filteredResults, sortState)
+    }
+    val horizontalScrollState = rememberScrollState()
+    val selectedResult = selectedResultIndex?.let { idx -> results.find { it.index == idx } }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Control Bar
@@ -891,7 +1020,7 @@ private fun ResultsTab(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Surface(
                                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
@@ -911,7 +1040,9 @@ private fun ResultsTab(
                                     Text(
                                         "Running: ${jobState.completed}/${jobState.total} (${jobState.errors} errors)",
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 is VariationJobState.Paused -> {
@@ -919,7 +1050,9 @@ private fun ResultsTab(
                                         "Paused: ${jobState.completed}/${jobState.total} (${jobState.errors} errors)",
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.tertiary,
-                                        fontSize = 13.sp
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 is VariationJobState.Stopped -> {
@@ -927,7 +1060,9 @@ private fun ResultsTab(
                                         "Stopped at ${jobState.completed}/${jobState.total} (${jobState.errors} errors)",
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.error,
-                                        fontSize = 13.sp
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 is VariationJobState.Completed -> {
@@ -935,7 +1070,9 @@ private fun ResultsTab(
                                         "Completed ${jobState.total} requests (${jobState.errors} errors)",
                                         fontWeight = FontWeight.Bold,
                                         color = Color(0xFF2E7D32),
-                                        fontSize = 13.sp
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 else -> {
@@ -945,23 +1082,96 @@ private fun ResultsTab(
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box {
+                            OutlinedButton(
+                                onClick = { showColumnMenu = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text("Columns (${visibleColumnKeys.size})", fontSize = 11.sp)
+                            }
+                            DropdownMenu(
+                                expanded = showColumnMenu,
+                                onDismissRequest = { showColumnMenu = false }
+                            ) {
+                                allColumnKeys.forEach { key ->
+                                    val checked = columnVisibility.isVisible(key)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Checkbox(
+                                                    checked = checked,
+                                                    onCheckedChange = null
+                                                )
+                                                Text(tableColumnLabel(key), fontSize = 13.sp)
+                                            }
+                                        },
+                                        onClick = { columnVisibility = columnVisibility.toggle(key) }
+                                    )
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "Reset defaults",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        columnVisibility = VariationTableVisibilityState()
+                                        showColumnMenu = false
+                                    }
+                                )
+                            }
+                        }
+
                         if (jobState is VariationJobState.Running) {
-                            FilledTonalButton(onClick = onPause) {
+                            FilledTonalButton(
+                                onClick = onPause,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
                                 Text("Pause", fontSize = 12.sp)
                             }
-                            Button(onClick = onStop, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                            Button(
+                                onClick = onStop,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
                                 Text("Stop", fontSize = 12.sp)
                             }
                         } else if (jobState is VariationJobState.Paused) {
-                            Button(onClick = onResume) {
+                            Button(
+                                onClick = onResume,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
                                 Text("Resume", fontSize = 12.sp)
                             }
-                            Button(onClick = onStop, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                            Button(
+                                onClick = onStop,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
                                 Text("Stop", fontSize = 12.sp)
                             }
                         } else {
-                            OutlinedButton(onClick = onEditConfig) {
+                            OutlinedButton(
+                                onClick = onEditConfig,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
                                 Text("Edit Config", fontSize = 12.sp)
                             }
                         }
@@ -977,395 +1187,1156 @@ private fun ResultsTab(
             }
         }
 
-        // Table Header
+        // Burp-style View Filter Bar
         Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-            modifier = Modifier.fillMaxWidth()
+            color = if (viewFilter.isActive) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+            border = if (viewFilter.isActive) {
+                BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+            } else {
+                BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { showFilterDialog = true }
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                TableHeaderText("#", width = 36.dp)
-                Text("Payload / Tuple", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 11.sp)
-                TableHeaderText("Status", width = 55.dp)
-                TableHeaderText("Size", width = 60.dp)
-                TableHeaderText("Time", width = 50.dp)
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_filter_sliders),
+                        contentDescription = "View filter",
+                        tint = if (viewFilter.isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = formatViewFilterSummary(viewFilter, filteredResults.size, results.size),
+                        fontSize = 12.sp,
+                        fontWeight = if (viewFilter.isActive) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (viewFilter.isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (viewFilter.isActive) {
+                    TextButton(
+                        onClick = { viewFilter = VariationTableFilter() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(26.dp)
+                    ) {
+                        Text("Clear", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // Sticky Horizontally Scrollable Table Header
+        if (visibleColumnKeys.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(horizontalScrollState)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    visibleColumnKeys.forEach { key ->
+                        val isActiveSort = sortState.column == key
+                        val arrow = if (isActiveSort) {
+                            if (sortState.direction == SortDirection.ASCENDING) " ▲" else " ▼"
+                        } else ""
+                        Box(
+                            modifier = Modifier
+                                .width(tableColumnWidth(key))
+                                .clickable { sortState = toggleTableSort(sortState, key) }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "${tableColumnLabel(key)}$arrow",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = if (isActiveSort) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
             }
         }
 
         // Results Lazy List
-        if (results.isEmpty()) {
+        if (visibleColumnKeys.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    "All columns are hidden. Open Columns to show fields.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp
+                )
+            }
+        } else if (results.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("No results yet. Run an attack from the Config tab.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        } else if (filteredResults.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    Text(
+                        "No results match the current View filter.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp
+                    )
+                    OutlinedButton(onClick = { viewFilter = VariationTableFilter() }) {
+                        Text("Clear View Filter", fontSize = 12.sp)
+                    }
+                }
+            }
         } else {
             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                items(results, key = { it.index }) { item ->
-                    ResultRow(item = item, onClick = { selectedResult = item })
+                items(sortedResults, key = { it.index }) { item ->
+                    ResultRow(
+                        item = item,
+                        visibleColumns = visibleColumnKeys,
+                        horizontalScrollState = horizontalScrollState,
+                        onClick = { selectedResultIndex = item.index }
+                    )
                     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
                 }
             }
         }
     }
 
+    if (showFilterDialog) {
+        ViewFilterDialog(
+            initialFilter = viewFilter,
+            onApply = { updatedFilter ->
+                viewFilter = updatedFilter
+                showFilterDialog = false
+            },
+            onDismiss = { showFilterDialog = false }
+        )
+    }
+
     selectedResult?.let { res ->
         ResultDetailDialog(
             result = res,
-            onDismiss = { selectedResult = null }
+            onUpdateComment = onUpdateComment,
+            onDismiss = { selectedResultIndex = null }
         )
     }
 }
 
-@Composable
-private fun TableHeaderText(text: String, width: androidx.compose.ui.unit.Dp) {
-    Text(text = text, modifier = Modifier.width(width), fontWeight = FontWeight.Bold, fontSize = 11.sp)
+private fun tableColumnWidth(key: TableColumnKey): Dp = when (key) {
+    is TableColumnKey.Payload -> 120.dp
+    is TableColumnKey.Fixed -> when (key.column) {
+        VariationTableColumn.REQUEST -> 64.dp
+        VariationTableColumn.STATUS_CODE -> 82.dp
+        VariationTableColumn.TIME_OF_DAY -> 84.dp
+        VariationTableColumn.RESPONSE_RECEIVED -> 112.dp
+        VariationTableColumn.RESPONSE_COMPLETED -> 120.dp
+        VariationTableColumn.ERROR -> 56.dp
+        VariationTableColumn.TIMEOUT -> 64.dp
+        VariationTableColumn.LENGTH -> 86.dp
+        VariationTableColumn.COOKIES -> 150.dp
+        VariationTableColumn.LOCATION -> 160.dp
+        VariationTableColumn.COMMENT -> 140.dp
+    }
 }
 
 @Composable
 private fun ResultRow(
     item: VariationResult,
+    visibleColumns: List<TableColumnKey>,
+    horizontalScrollState: androidx.compose.foundation.ScrollState,
     onClick: () -> Unit
 ) {
+    val rowBg = if (item.isBaseline) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+    } else {
+        Color.Transparent
+    }
+
     Row(
         modifier = Modifier
-            .fillMaxWidth()
+            .background(rowBg)
+            .horizontalScroll(horizontalScrollState)
             .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text = "${item.index}", modifier = Modifier.width(36.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = item.displayPayload, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-            if (!item.location.isNullOrBlank()) {
-                Text(
-                    text = "-> ${item.location}",
-                    color = Color(0xFF1565C0),
-                    fontSize = 10.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (item.displayErrorMessage != null) {
-                Text(text = item.displayErrorMessage ?: "", color = MaterialTheme.colorScheme.error, fontSize = 10.sp)
+        visibleColumns.forEach { key ->
+            val cellWidth = tableColumnWidth(key)
+            Box(
+                modifier = Modifier
+                    .width(cellWidth)
+                    .padding(horizontal = 4.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                when (key) {
+                    is TableColumnKey.Payload -> {
+                        val valText = item.payloadValues.getOrElse(key.positionIndex) {
+                            if (key.positionIndex == 0) item.displayPayload else ""
+                        }
+                        Text(
+                            text = valText,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    is TableColumnKey.Fixed -> when (key.column) {
+                        VariationTableColumn.REQUEST -> {
+                            Text(
+                                text = if (item.isBaseline) "0 (base)" else "${item.index}",
+                                fontSize = 11.sp,
+                                fontWeight = if (item.isBaseline) FontWeight.Bold else FontWeight.Normal,
+                                color = if (item.isBaseline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        VariationTableColumn.STATUS_CODE -> {
+                            if (item.statusCode != null) {
+                                val color = when (item.statusCode / 100) {
+                                    2 -> Color(0xFF2E7D32)
+                                    3 -> Color(0xFF1565C0)
+                                    4 -> Color(0xFFE65100)
+                                    else -> Color(0xFFC62828)
+                                }
+                                Surface(
+                                    color = color.copy(alpha = 0.15f),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = "${item.statusCode}",
+                                        color = color,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
+                            } else if (item.isTimeout) {
+                                Text("TO", color = Color(0xFFE65100), fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            } else {
+                                Text("ERR", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            }
+                        }
+                        VariationTableColumn.TIME_OF_DAY -> {
+                            Text(
+                                text = formatTimeOfDay(item.timestampMs),
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        VariationTableColumn.RESPONSE_RECEIVED -> {
+                            Text(
+                                text = "${item.responseReceivedMs} ms",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        VariationTableColumn.RESPONSE_COMPLETED -> {
+                            Text(
+                                text = "${item.elapsedTimeMs} ms",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        VariationTableColumn.ERROR -> {
+                            if (item.hasError) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.15f),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = "ERR",
+                                        color = MaterialTheme.colorScheme.error,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                        VariationTableColumn.TIMEOUT -> {
+                            if (item.isTimeout) {
+                                Surface(
+                                    color = Color(0xFFE65100).copy(alpha = 0.15f),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = "TO",
+                                        color = Color(0xFFE65100),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                        VariationTableColumn.LENGTH -> {
+                            val lenText = if (item.isTruncated) "${item.responseSizeBytes}*" else "${item.responseSizeBytes}"
+                            Text(
+                                text = lenText,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        VariationTableColumn.COOKIES -> {
+                            Text(
+                                text = item.cookies.joinToString("; "),
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        VariationTableColumn.LOCATION -> {
+                            Text(
+                                text = item.location.orEmpty(),
+                                fontSize = 11.sp,
+                                color = Color(0xFF1565C0),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        VariationTableColumn.COMMENT -> {
+                            Text(
+                                text = item.comment,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
             }
         }
-
-        Box(modifier = Modifier.width(55.dp)) {
-            if (item.statusCode != null) {
-                val color = when (item.statusCode / 100) {
-                    2 -> Color(0xFF2E7D32)
-                    3 -> Color(0xFF1565C0)
-                    4 -> Color(0xFFE65100)
-                    else -> Color(0xFFC62828)
-                }
-                Surface(
-                    color = color.copy(alpha = 0.15f),
-                    shape = RoundedCornerShape(4.dp)
-                ) {
-                    Text(
-                        text = "${item.statusCode}",
-                        color = color,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                    )
-                }
-            } else {
-                Text("ERR", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold, fontSize = 11.sp)
-            }
-        }
-
-        val sizeStr = if (item.isTruncated) "${formatBytes(item.responseSizeBytes)} [trunc]" else formatBytes(item.responseSizeBytes)
-        Text(text = sizeStr, modifier = Modifier.width(60.dp), fontSize = 11.sp)
-        Text(text = "${item.elapsedTimeMs}ms", modifier = Modifier.width(50.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 @Composable
 private fun ResultDetailDialog(
     result: VariationResult,
+    onUpdateComment: (Int, String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var inspectorTabIndex by remember(result.index) { mutableIntStateOf(0) }
+    var copiedRequest by remember(result.index) { mutableStateOf(false) }
+    var copiedResponse by remember(result.index) { mutableStateOf(false) }
+    var findQuery by remember(result.index) { mutableStateOf("") }
+    var showHexPreview by remember(result.index) { mutableStateOf(false) }
+    var commentDraft by remember(result.index, result.comment) { mutableStateOf(result.comment) }
 
-    AlertDialog(
+    val responseHeaderBlock = remember(result.statusLine, result.responseHeaders) {
+        buildList {
+            if (!result.statusLine.isNullOrBlank()) add(result.statusLine)
+            addAll(result.responseHeaders)
+        }.joinToString("\n")
+    }
+
+    val responseBodyText = remember(result.responseBody, result.isResponseBinary) {
+        val bytes = result.responseBody
+        if (bytes == null || bytes.isEmpty() || result.isResponseBinary) {
+            ""
+        } else {
+            String(bytes, StandardCharsets.UTF_8)
+        }
+    }
+
+    val fullCopyableResponse = remember(result.statusLine, result.responseHeaders, result.responseBody, result.isResponseBinary) {
+        val headerSection = buildList {
+            if (!result.statusLine.isNullOrBlank()) add(result.statusLine)
+            addAll(result.responseHeaders)
+        }.joinToString("\r\n")
+        val bodyPart = when {
+            result.responseBody == null || result.responseBody.isEmpty() -> ""
+            result.isResponseBinary -> formatHexDump(result.responseBody, 4096)
+            else -> String(result.responseBody, StandardCharsets.UTF_8)
+        }
+        when {
+            headerSection.isNotEmpty() && bodyPart.isNotEmpty() -> "$headerSection\r\n\r\n$bodyPart"
+            headerSection.isNotEmpty() -> headerSection
+            else -> bodyPart
+        }
+    }
+
+    val displayResponseText = remember(responseHeaderBlock, responseBodyText, result.responseBody, result.responseSizeBytes, result.isResponseBinary) {
+        when {
+            result.isResponseBinary -> responseHeaderBlock
+            result.responseBody == null && result.responseSizeBytes > 0 -> {
+                val evictedNote = "(Response body evicted from memory budget or unavailable)"
+                if (responseHeaderBlock.isNotEmpty()) "$responseHeaderBlock\n\n$evictedNote" else evictedNote
+            }
+            responseHeaderBlock.isNotEmpty() && responseBodyText.isNotEmpty() -> "$responseHeaderBlock\n\n$responseBodyText"
+            responseHeaderBlock.isNotEmpty() -> responseHeaderBlock
+            responseBodyText.isNotEmpty() -> responseBodyText
+            else -> ""
+        }
+    }
+
+    val searchHighlight = remember(displayResponseText, findQuery) {
+        buildHighlightedText(displayResponseText, findQuery)
+    }
+
+    Dialog(
         onDismissRequest = onDismiss,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Request #${result.index}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Surface(
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
-                        shape = RoundedCornerShape(4.dp)
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .fillMaxHeight(0.88f),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Header Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            text = result.attackType.displayName,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        val reqLabel = if (result.isBaseline) "Request #0 (base)" else "Request #${result.index}"
+                        Text(reqLabel, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                text = result.attackType.displayName,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Close", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+
+                // 3-Tab Strip (Response default, Request, Info)
+                val inspectorTabs = listOf("Response", "Request", "Info")
+                TabRow(selectedTabIndex = inspectorTabIndex) {
+                    inspectorTabs.forEachIndexed { index, title ->
+                        Tab(
+                            selected = inspectorTabIndex == index,
+                            onClick = { inspectorTabIndex = index },
+                            text = { Text(title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
                         )
                     }
                 }
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // Key Metrics Row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // Status
-                    Surface(
-                        modifier = Modifier.weight(1f),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
-                            Text("STATUS", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline, fontWeight = FontWeight.Bold)
-                            if (result.statusCode != null) {
-                                val color = when (result.statusCode / 100) {
-                                    2 -> Color(0xFF2E7D32)
-                                    3 -> Color(0xFF1565C0)
-                                    4 -> Color(0xFFE65100)
-                                    else -> Color(0xFFC62828)
+
+                when (inspectorTabIndex) {
+                    0 -> {
+                        // RESPONSE TAB
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            // Top status + telemetry + copy bar
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .horizontalScroll(rememberScrollState()),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (result.statusCode != null) {
+                                        val statusColor = when (result.statusCode / 100) {
+                                            2 -> Color(0xFF2E7D32)
+                                            3 -> Color(0xFF1565C0)
+                                            4 -> Color(0xFFE65100)
+                                            else -> Color(0xFFC62828)
+                                        }
+                                        Surface(
+                                            color = statusColor.copy(alpha = 0.15f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        ) {
+                                            Text(
+                                                text = "${result.statusCode}",
+                                                color = statusColor,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 12.sp,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    } else if (result.isTimeout) {
+                                        Text("TO", color = Color(0xFFE65100), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    } else {
+                                        Text("ERR", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+
+                                    Text(
+                                        text = "${result.responseSizeBytes} B",
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "TTFB ${result.responseReceivedMs}ms / ${result.elapsedTimeMs}ms",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+
+                                    if (!result.responseContentEncoding.isNullOrBlank()) {
+                                        Surface(
+                                            color = if (result.isResponseBodyDecoded) {
+                                                MaterialTheme.colorScheme.primaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.errorContainer
+                                            },
+                                            shape = RoundedCornerShape(4.dp)
+                                        ) {
+                                            Text(
+                                                text = if (result.isResponseBodyDecoded) {
+                                                    "${result.responseContentEncoding} • decoded"
+                                                } else {
+                                                    "${result.responseContentEncoding} • raw"
+                                                },
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (result.isResponseBodyDecoded) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onErrorContainer
+                                                },
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                 }
-                                Text("${result.statusCode}", color = color, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboardManager.setText(AnnotatedString(fullCopyableResponse))
+                                        copiedResponse = true
+                                    },
+                                    enabled = fullCopyableResponse.isNotEmpty(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text(if (copiedResponse) "Copied!" else "Copy Response", fontSize = 11.sp)
+                                }
+                            }
+
+                            // Find in response
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = findQuery,
+                                    onValueChange = { findQuery = it },
+                                    placeholder = { Text("Find in response...", fontSize = 12.sp) },
+                                    singleLine = true,
+                                    textStyle = LocalTextStyle.current.copy(fontSize = 12.sp),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (findQuery.isNotBlank()) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "${searchHighlight.matchCount} matches",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (result.responseDecodingError != null) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "⚠️ Content-Encoding decode failed (${result.responseDecodingError}); showing raw wire bytes.",
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(8.dp)
+                                    )
+                                }
+                            }
+
+                            if (result.isResponseBodyTruncated) {
+                                Surface(
+                                    color = Color(0xFFFEF3C7),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "Preview capped at 64 KB (or evicted from memory budget) — full length: ${result.responseSizeBytes} bytes",
+                                        color = Color(0xFFB45309),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(8.dp)
+                                    )
+                                }
+                            }
+
+                            if (result.errorMessage != null && displayResponseText.isEmpty() && !result.isResponseBinary) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = result.errorMessage,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+
+                            if (result.isResponseBinary && result.responseBody != null) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (responseHeaderBlock.isNotEmpty()) {
+                                        Surface(
+                                            color = Color(0xFF1E1E1E),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            SelectionContainer {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .horizontalScroll(rememberScrollState())
+                                                        .padding(10.dp)
+                                                ) {
+                                                    Text(
+                                                        text = searchHighlight.annotated,
+                                                        color = Color(0xFFD4D4D4),
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 15.sp
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = result.responseBinarySummary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(
+                                                onClick = { showHexPreview = !showHexPreview },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                            ) {
+                                                Text(if (showHexPreview) "Hide Hex" else "Show Hex", fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+
+                                    if (showHexPreview) {
+                                        val hexLimit = 4096
+                                        val hexText = remember(result.responseBody) {
+                                            formatHexDump(result.responseBody, hexLimit)
+                                        }
+                                        if (result.responseBody.size > hexLimit) {
+                                            Text(
+                                                text = "Showing first $hexLimit of ${result.responseBody.size} captured bytes",
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Surface(
+                                            color = Color(0xFF1E1E1E),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            SelectionContainer {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .horizontalScroll(rememberScrollState())
+                                                        .padding(10.dp)
+                                                ) {
+                                                    Text(
+                                                        text = hexText,
+                                                        color = Color(0xFFD4D4D4),
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 15.sp
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
-                                Text("ERROR", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Surface(
+                                    color = Color(0xFF1E1E1E),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                ) {
+                                    if (displayResponseText.isEmpty()) {
+                                        Box(
+                                            modifier = Modifier.fillMaxSize().padding(12.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "(No response body or headers)",
+                                                color = Color(0xFF9CA3AF),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                    } else {
+                                        SelectionContainer {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .verticalScroll(rememberScrollState())
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .padding(10.dp)
+                                            ) {
+                                                Text(
+                                                    text = searchHighlight.annotated,
+                                                    color = Color(0xFFD4D4D4),
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 11.sp,
+                                                    lineHeight = 15.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // Size
-                    Surface(
-                        modifier = Modifier.weight(1f),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
-                            Text("SIZE", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline, fontWeight = FontWeight.Bold)
-                            val sizeStr = if (result.isTruncated) "${formatBytes(result.responseSizeBytes)} [trunc]" else formatBytes(result.responseSizeBytes)
-                            Text(sizeStr, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        }
-                    }
+                    1 -> {
+                        // REQUEST TAB
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Generated Raw Request", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                val rawText = result.rawRequestText
+                                if (rawText != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            clipboardManager.setText(AnnotatedString(rawText))
+                                            copiedRequest = true
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text(if (copiedRequest) "Copied!" else "Copy Request", fontSize = 11.sp)
+                                    }
+                                }
+                            }
 
-                    // Time
-                    Surface(
-                        modifier = Modifier.weight(1f),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
-                            Text("TIME", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline, fontWeight = FontWeight.Bold)
-                            Text("${result.elapsedTimeMs} ms", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        }
-                    }
-                }
-
-                if (result.errorMessage != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = result.errorMessage,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(8.dp)
-                        )
-                    }
-                }
-
-                if (!result.statusLine.isNullOrBlank()) {
-                    Text(
-                        text = result.statusLine,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                if (!result.location.isNullOrBlank()) {
-                    Surface(
-                        color = Color(0xFF1565C0).copy(alpha = 0.12f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("REDIRECT LOCATION", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF1565C0))
-                            Text(
-                                text = result.location,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = Color(0xFF1565C0)
-                            )
-                        }
-                    }
-                }
-
-                // Position to Payload Breakdown
-                Text("Position-to-Payload Mapping", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                if (result.attackType == AttackType.BATTERING_RAM) {
-                    Text(
-                        "Battering Ram applies the exact same payload simultaneously to all marked positions.",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.outline
-                    )
-                }
-
-                if (result.positionPayloads.isNotEmpty()) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            result.positionPayloads.forEach { (pos, payloadVal) ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = pos,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        shape = RoundedCornerShape(4.dp)
+                            val wireReq = result.rawRequestText
+                            Surface(
+                                color = Color(0xFF1E1E1E),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            ) {
+                                if (wireReq != null) {
+                                    SelectionContainer {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .verticalScroll(rememberScrollState())
+                                                .horizontalScroll(rememberScrollState())
+                                                .padding(10.dp)
+                                        ) {
+                                            Text(
+                                                text = wireReq,
+                                                color = Color(0xFFD4D4D4),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                lineHeight = 15.sp
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize().padding(12.dp),
+                                        contentAlignment = Alignment.Center
                                     ) {
                                         Text(
-                                            text = payloadVal,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            "Raw request text not available.",
+                                            fontSize = 12.sp,
+                                            color = Color(0xFF9CA3AF)
                                         )
                                     }
                                 }
                             }
                         }
                     }
-                } else {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Payload:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            Text(result.payload, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                        }
-                    }
-                }
 
-                if (result.responseHeaders.isNotEmpty()) {
-                    Text("Response Headers", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    Surface(
-                        color = Color(0xFF1E1E1E),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 180.dp)
-                    ) {
-                        Box(
+                    else -> {
+                        // INFO TAB
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
-                                .padding(8.dp)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = result.responseHeaders.joinToString("\n"),
-                                color = Color(0xFFD4D4D4),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-                }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Text("STATUS", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline, fontWeight = FontWeight.Bold)
+                                        if (result.statusCode != null) {
+                                            val color = when (result.statusCode / 100) {
+                                                2 -> Color(0xFF2E7D32)
+                                                3 -> Color(0xFF1565C0)
+                                                4 -> Color(0xFFE65100)
+                                                else -> Color(0xFFC62828)
+                                            }
+                                            Text("${result.statusCode}", color = color, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        } else if (result.isTimeout) {
+                                            Text("TIMEOUT", color = Color(0xFFE65100), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        } else {
+                                            Text("ERROR", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        }
+                                    }
+                                }
 
-                // Generated Raw Request
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Generated Raw Request", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    val rawText = result.rawRequestText
-                    if (rawText != null) {
-                        OutlinedButton(
-                            onClick = {
-                                clipboardManager.setText(AnnotatedString(rawText))
-                                copied = true
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text(if (copied) "Copied!" else "Copy Request", fontSize = 11.sp)
-                        }
-                    }
-                }
+                                Surface(
+                                    modifier = Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Text("LENGTH", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline, fontWeight = FontWeight.Bold)
+                                        val sizeStr = if (result.isTruncated) "${result.responseSizeBytes} B [50M]" else "${result.responseSizeBytes} B"
+                                        Text(sizeStr, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    }
+                                }
+                            }
 
-                val wireReq = result.rawRequestText
-                if (wireReq != null) {
-                    Surface(
-                        color = Color(0xFF1E1E1E),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 240.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .padding(8.dp)
-                        ) {
-                            Text(
-                                text = wireReq,
-                                color = Color(0xFFD4D4D4),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Text("TIME OF DAY", fontSize = 9.sp, color = MaterialTheme.colorScheme.outline, fontWeight = FontWeight.Bold)
+                                        Text(
+                                            text = formatTimeOfDay(result.timestampMs).ifBlank { "-" },
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Text("RECEIVED", fontSize = 9.sp, color = MaterialTheme.colorScheme.outline, fontWeight = FontWeight.Bold)
+                                        Text("${result.responseReceivedMs} ms", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    }
+                                }
+                                Surface(
+                                    modifier = Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Text("COMPLETED", fontSize = 9.sp, color = MaterialTheme.colorScheme.outline, fontWeight = FontWeight.Bold)
+                                        Text("${result.elapsedTimeMs} ms", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+
+                            if (result.errorMessage != null) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = result.errorMessage,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.padding(8.dp)
+                                    )
+                                }
+                            }
+
+                            if (!result.location.isNullOrBlank()) {
+                                Surface(
+                                    color = Color(0xFF1565C0).copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("REDIRECT LOCATION", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF1565C0))
+                                        SelectionContainer {
+                                            Text(
+                                                text = result.location,
+                                                fontSize = 12.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = Color(0xFF1565C0)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (result.cookies.isNotEmpty()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text("SET-COOKIE (${result.cookies.size})", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                        SelectionContainer {
+                                            Text(
+                                                text = result.cookies.joinToString("\n"),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Editable Comment
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Comment", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = commentDraft,
+                                        onValueChange = { commentDraft = it },
+                                        placeholder = { Text("Add note for this result...", fontSize = 12.sp) },
+                                        singleLine = true,
+                                        textStyle = LocalTextStyle.current.copy(fontSize = 12.sp),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            onUpdateComment(result.index, commentDraft.trim())
+                                            Toast.makeText(context, "Comment saved", Toast.LENGTH_SHORT).show()
+                                        },
+                                        enabled = commentDraft != result.comment,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Save", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+
+                            // Position to Payload Breakdown
+                            Text("Position-to-Payload Mapping", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            if (result.attackType == AttackType.BATTERING_RAM) {
+                                Text(
+                                    "Battering Ram applies the exact same payload simultaneously to all marked positions.",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
+
+                            if (result.positionPayloads.isNotEmpty()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        result.positionPayloads.forEach { (pos, payloadVal) ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = pos,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                                    shape = RoundedCornerShape(4.dp)
+                                                ) {
+                                                    Text(
+                                                        text = payloadVal,
+                                                        fontSize = 11.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("Payload:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(result.payload, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                    }
+                                }
+                            }
                         }
                     }
-                } else {
-                    Text(
-                        "Raw request text not available.",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.outline
-                    )
                 }
-            }
-        },
-        confirmButton = {
-            Button(onClick = onDismiss) {
-                Text("Close")
             }
         }
-    )
+    }
+}
+
+private data class HighlightedSearchText(
+    val annotated: AnnotatedString,
+    val matchCount: Int
+)
+
+private fun buildHighlightedText(text: String, query: String): HighlightedSearchText {
+    val q = query.trim()
+    if (q.isEmpty() || text.isEmpty()) {
+        return HighlightedSearchText(AnnotatedString(text), 0)
+    }
+    var count = 0
+    val annotated = buildAnnotatedString {
+        append(text)
+        var startIdx = 0
+        while (startIdx < text.length) {
+            val foundIdx = text.indexOf(q, startIndex = startIdx, ignoreCase = true)
+            if (foundIdx == -1) break
+            count++
+            if (count <= 200) {
+                addStyle(
+                    style = SpanStyle(
+                        background = Color(0xFFFACC15),
+                        color = Color.Black,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    start = foundIdx,
+                    end = foundIdx + q.length
+                )
+            }
+            startIdx = foundIdx + q.length
+        }
+    }
+    return HighlightedSearchText(annotated, count)
 }
 
 @Composable
@@ -1506,4 +2477,162 @@ private fun formatBytes(bytes: Long): String {
     if (kb < 1024) return "%.1f KB".format(kb)
     val mb = kb / 1024.0
     return "%.1f MB".format(mb)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ViewFilterDialog(
+    initialFilter: VariationTableFilter,
+    onApply: (VariationTableFilter) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var draft by remember(initialFilter) { mutableStateOf(initialFilter) }
+    val regexError = remember(draft.useRegex, draft.caseSensitive, draft.searchQuery) {
+        validateFilterRegex(draft)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_filter_sliders),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text("View Filter", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedTextField(
+                    value = draft.searchQuery,
+                    onValueChange = { draft = draft.copy(searchQuery = it) },
+                    label = { Text("Search text", fontSize = 12.sp) },
+                    placeholder = { Text("Search response body, headers, payload, comment...", fontSize = 12.sp) },
+                    singleLine = true,
+                    isError = regexError != null,
+                    supportingText = regexError?.let { err -> { Text(err, fontSize = 11.sp) } },
+                    textStyle = LocalTextStyle.current.copy(fontSize = 12.sp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = draft.useRegex,
+                        onClick = { draft = draft.copy(useRegex = !draft.useRegex) },
+                        label = { Text("Regex", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = draft.caseSensitive,
+                        onClick = { draft = draft.copy(caseSensitive = !draft.caseSensitive) },
+                        label = { Text("Case sensitive", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = draft.negativeSearch,
+                        onClick = { draft = draft.copy(negativeSearch = !draft.negativeSearch) },
+                        label = { Text("Negative search", fontSize = 11.sp) }
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Filter by status code", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = draft.show2xx,
+                            onClick = { draft = draft.copy(show2xx = !draft.show2xx) },
+                            label = { Text("2xx", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = draft.show3xx,
+                            onClick = { draft = draft.copy(show3xx = !draft.show3xx) },
+                            label = { Text("3xx", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = draft.show4xx,
+                            onClick = { draft = draft.copy(show4xx = !draft.show4xx) },
+                            label = { Text("4xx", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = draft.show5xx,
+                            onClick = { draft = draft.copy(show5xx = !draft.show5xx) },
+                            label = { Text("5xx", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = draft.showOtherStatus,
+                            onClick = { draft = draft.copy(showOtherStatus = !draft.showOtherStatus) },
+                            label = { Text("Other/Err", fontSize = 11.sp) }
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Filter by attributes", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = draft.onlyWithErrors,
+                            onClick = { draft = draft.copy(onlyWithErrors = !draft.onlyWithErrors) },
+                            label = { Text("Has Error", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = draft.onlyWithTimeouts,
+                            onClick = { draft = draft.copy(onlyWithTimeouts = !draft.onlyWithTimeouts) },
+                            label = { Text("Has Timeout", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = draft.onlyWithCookies,
+                            onClick = { draft = draft.copy(onlyWithCookies = !draft.onlyWithCookies) },
+                            label = { Text("Has Cookies", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = draft.onlyWithLocation,
+                            onClick = { draft = draft.copy(onlyWithLocation = !draft.onlyWithLocation) },
+                            label = { Text("Has Location", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = draft.onlyWithComment,
+                            onClick = { draft = draft.copy(onlyWithComment = !draft.onlyWithComment) },
+                            label = { Text("Has Comment", fontSize = 11.sp) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onApply(draft) },
+                enabled = regexError == null
+            ) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { draft = VariationTableFilter() }) {
+                    Text("Reset")
+                }
+                OutlinedButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+            }
+        }
+    )
 }

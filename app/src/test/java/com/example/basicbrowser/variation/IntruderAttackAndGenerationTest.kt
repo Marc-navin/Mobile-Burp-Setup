@@ -814,5 +814,159 @@ class IntruderAttackAndGenerationTest {
             }
         }
     }
+
+    @Test
+    fun testPayloadValuesOrder_allAttackTypes() {
+        val baseRequest = HttpRequestData(
+            method = "POST",
+            url = "http://example.com/auth",
+            headers = listOf("Host: example.com"),
+            body = "u=§alice§&p=§secret§".toByteArray(StandardCharsets.UTF_8)
+        )
+        val points = IntruderRequestGenerator.parseInsertionPoints(baseRequest)
+        assertEquals(2, points.size)
+
+        // 1. Sniper: active slot gets payload, inactive slots get ""
+        val sniperReqs = IntruderRequestGenerator.generateRequests(
+            VariationConfig(
+                baseRequest = baseRequest,
+                attackType = AttackType.SNIPER,
+                sniperPayloads = listOf("P1", "P2")
+            )
+        )
+        assertEquals(
+            listOf(
+                listOf("P1", ""),
+                listOf("P2", ""),
+                listOf("", "P1"),
+                listOf("", "P2")
+            ),
+            sniperReqs.map { it.payloadValues }
+        )
+
+        // 2. Battering Ram: identical value in every slot
+        val brReqs = IntruderRequestGenerator.generateRequests(
+            VariationConfig(
+                baseRequest = baseRequest,
+                attackType = AttackType.BATTERING_RAM,
+                batteringRamPayloads = listOf("B1", "B2")
+            )
+        )
+        assertEquals(
+            listOf(listOf("B1", "B1"), listOf("B2", "B2")),
+            brReqs.map { it.payloadValues }
+        )
+
+        // 3. Pitchfork: ordered tuple per lockstep row
+        val pfReqs = IntruderRequestGenerator.generateRequests(
+            VariationConfig(
+                baseRequest = baseRequest,
+                attackType = AttackType.PITCHFORK,
+                pitchforkPayloads = mapOf(
+                    points[0].id to listOf("u1", "u2"),
+                    points[1].id to listOf("p1", "p2")
+                )
+            )
+        )
+        assertEquals(
+            listOf(listOf("u1", "p1"), listOf("u2", "p2")),
+            pfReqs.map { it.payloadValues }
+        )
+
+        // 4. Cluster Bomb: ordered Cartesian tuple
+        val cbReqs = IntruderRequestGenerator.generateRequests(
+            VariationConfig(
+                baseRequest = baseRequest,
+                attackType = AttackType.CLUSTER_BOMB,
+                clusterBombPayloads = mapOf(
+                    points[0].id to listOf("u1", "u2"),
+                    points[1].id to listOf("p1", "p2")
+                )
+            )
+        )
+        assertEquals(
+            listOf(
+                listOf("u1", "p1"),
+                listOf("u1", "p2"),
+                listOf("u2", "p1"),
+                listOf("u2", "p2")
+            ),
+            cbReqs.map { it.payloadValues }
+        )
+    }
+
+    @Test
+    fun testIncludeBaselineRequest_prependsRequestZeroAndExecutesInEngine() {
+        val server = ServerSocket(0)
+        val port = server.localPort
+        val receivedPaths = Collections.synchronizedList(ArrayList<String>())
+
+        val serverThread = Thread {
+            for (i in 0 until 3) {
+                val client = server.accept()
+                val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+                val reqLine = reader.readLine() ?: ""
+                receivedPaths.add(reqLine.split(" ").getOrNull(1) ?: "")
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
+                val writer = OutputStreamWriter(client.getOutputStream())
+                writer.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                writer.flush()
+                client.close()
+            }
+            server.close()
+        }
+        serverThread.start()
+
+        val rawTemplate = "GET /api?user=§alice§&role=§guest§ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"
+        val baseRequest = HttpRequestData(
+            method = "GET",
+            url = "http://127.0.0.1:$port/api?user=§alice§&role=§guest§",
+            headers = listOf("Host: 127.0.0.1:$port")
+        )
+        val config = VariationConfig(
+            baseRequest = baseRequest,
+            attackType = AttackType.SNIPER,
+            sniperPayloads = listOf("eve"),
+            delayMs = 0L,
+            rawTemplate = rawTemplate,
+            includeBaselineRequest = true
+        )
+
+        val summary = config.validate()
+        assertEquals(3, summary.plannedRequestCount)
+
+        val generated = IntruderRequestGenerator.generateRequests(config)
+        assertEquals(3, generated.size)
+        assertEquals(0, generated[0].index)
+        assertTrue(generated[0].isBaseline)
+        assertEquals("(baseline)", generated[0].payloadSummary)
+        assertTrue(generated[0].payloadValues.isEmpty())
+        assertEquals("http://127.0.0.1:$port/api?user=alice&role=guest", generated[0].request.url)
+
+        assertEquals(1, generated[1].index)
+        assertFalse(generated[1].isBaseline)
+        assertEquals(2, generated[2].index)
+        assertFalse(generated[2].isBaseline)
+
+        val engine = VariationEngine()
+        val results = Collections.synchronizedList(ArrayList<VariationResult>())
+        val latch = CountDownLatch(1)
+        engine.runJob(
+            config = config,
+            target = summary,
+            onProgress = { res, _, _, _ -> results.add(res) },
+            onFinished = { _, _, _, _ -> latch.countDown() }
+        )
+
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf("/api?user=alice&role=guest", "/api?user=eve&role=guest", "/api?user=alice&role=eve"), receivedPaths)
+        assertEquals(listOf(0, 1, 2), results.map { it.index })
+        assertTrue(results[0].isBaseline)
+        assertFalse(results[1].isBaseline)
+        assertFalse(results[2].isBaseline)
+    }
 }
 

@@ -20,6 +20,7 @@ class VariationRepository(
 ) {
     companion object {
         const val DEFAULT_MAX_RESULTS = 500
+        const val DEFAULT_MAX_TOTAL_BODY_BYTES = 8 * 1024 * 1024L // 8 MB aggregate preview budget
         private const val TAG = "VariationRepository"
         const val DEFAULT_RAW_TEMPLATE = "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: BasicBrowser/1.0\r\nAccept: */*\r\n\r\n"
 
@@ -68,8 +69,38 @@ class VariationRepository(
     }
 
     private val internalResults = ArrayList<VariationResult>(maxStoredResults)
+    private var maxTotalBodyBytes: Long = DEFAULT_MAX_TOTAL_BODY_BYTES
     private var pendingTargetSummary: TargetSummary? = null
     private var activeConfig: VariationConfig? = null
+
+    @Synchronized
+    fun setMaxTotalBodyBytesLimit(limit: Long) {
+        maxTotalBodyBytes = maxOf(0L, limit)
+        enforceBodyMemoryBudgetLocked()
+        _results.value = ArrayList(internalResults)
+    }
+
+    @Synchronized
+    fun getTotalResponseBodyBytes(): Long {
+        return internalResults.sumOf { it.responseBody?.size?.toLong() ?: 0L }
+    }
+
+    private fun enforceBodyMemoryBudgetLocked() {
+        var totalBodyBytes = internalResults.sumOf { it.responseBody?.size?.toLong() ?: 0L }
+        var i = 0
+        while (totalBodyBytes > maxTotalBodyBytes && i < internalResults.size) {
+            val existing = internalResults[i]
+            val bodyBytes = existing.responseBody
+            if (bodyBytes != null) {
+                totalBodyBytes -= bodyBytes.size.toLong()
+                internalResults[i] = existing.copy(
+                    responseBody = null,
+                    isResponseBodyTruncated = true
+                )
+            }
+            i++
+        }
+    }
 
     // Single background worker thread for sequential execution
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -152,6 +183,7 @@ class VariationRepository(
             internalResults.removeAt(0)
         }
         internalResults.add(result)
+        enforceBodyMemoryBudgetLocked()
         _results.value = ArrayList(internalResults)
 
         // Only update state if still running or paused
@@ -193,6 +225,15 @@ class VariationRepository(
 
     fun stop() {
         engine.stop()
+    }
+
+    @Synchronized
+    fun updateComment(requestIndex: Int, comment: String) {
+        val idx = internalResults.indexOfFirst { it.index == requestIndex }
+        if (idx != -1) {
+            internalResults[idx] = internalResults[idx].copy(comment = comment)
+            _results.value = ArrayList(internalResults)
+        }
     }
 
     @Synchronized

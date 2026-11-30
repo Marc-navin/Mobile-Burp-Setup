@@ -521,7 +521,7 @@ class RepeaterEngine {
     //  Binary Data Analysis
     // ------------------------------------------------------------------ //
 
-    private fun isBinaryPayload(bytes: ByteArray, headers: List<String>): Boolean {
+    internal fun isBinaryPayload(bytes: ByteArray, headers: List<String>): Boolean {
         val ct = headers.firstOrNull { it.startsWith("Content-Type:", ignoreCase = true) }
             ?.substringAfter(":")?.trim()?.lowercase() ?: ""
 
@@ -552,7 +552,7 @@ class RepeaterEngine {
         return controlCount > (sampleLength / 10)
     }
 
-    private fun analyzeBinarySummary(bytes: ByteArray, headers: List<String>): String {
+    internal fun analyzeBinarySummary(bytes: ByteArray, headers: List<String>): String {
         val ct = headers.firstOrNull { it.startsWith("Content-Type:", ignoreCase = true) }
             ?.substringAfter(":")?.trim() ?: "binary"
         return "Binary Data ($ct, ${bytes.size} bytes)"

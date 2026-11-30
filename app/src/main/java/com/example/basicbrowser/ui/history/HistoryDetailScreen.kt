@@ -785,7 +785,6 @@ private fun BodyContainer(
                         modifier = Modifier
                             .fillMaxWidth()
                             .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState())
                             .padding(8.dp)
                     ) {
                         Text(
@@ -793,6 +792,7 @@ private fun BodyContainer(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
+                            softWrap = true,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }

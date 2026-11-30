@@ -927,7 +927,6 @@ private fun RepeaterItemContent(
                                             .fillMaxWidth()
                                             .heightIn(min = 60.dp, max = 360.dp)
                                             .verticalScroll(rememberScrollState())
-                                            .horizontalScroll(rememberScrollState())
                                             .padding(8.dp)
                                     ) {
                                         Text(
@@ -935,6 +934,7 @@ private fun RepeaterItemContent(
                                             fontFamily = FontFamily.Monospace,
                                             fontSize = 11.sp,
                                             lineHeight = 15.sp,
+                                            softWrap = true,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }

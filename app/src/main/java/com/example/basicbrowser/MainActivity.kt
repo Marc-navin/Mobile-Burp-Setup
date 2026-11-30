@@ -15,20 +15,28 @@ import com.example.basicbrowser.proxy.tls.DevCaSslErrorHandler
 import android.net.http.SslError
 import android.webkit.SslErrorHandler
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -146,7 +154,10 @@ class MainActivity : ComponentActivity() {
             }
         }.start()
 
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         setContent {
             BasicBrowserTheme {
                 Surface(
@@ -270,6 +281,7 @@ fun AppScreen(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             if (currentScreen !is Screen.HistoryDetail &&
                 currentScreen !is Screen.InterceptDetail
@@ -401,7 +413,12 @@ fun AppScreen(
             }
         }
     ) { paddingValues ->
-        Box(modifier = Modifier.padding(paddingValues).fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .padding(paddingValues)
+                .consumeWindowInsets(paddingValues)
+                .fillMaxSize()
+        ) {
             val isBrowser = currentScreen == Screen.Browser
             Box(
                 modifier = if (isBrowser) {
@@ -599,6 +616,7 @@ fun BrowserScreen(
     val totalPaused = pausedRequests.size + pausedResponses.size
 
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
 
     val applyZoom: (Int) -> Unit = { percent ->
         zoomPercent = percent
@@ -645,111 +663,167 @@ fun BrowserScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(SurfaceContainerLowest)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .statusBarsPadding()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(
-                onClick = { webView?.let { customGoBack(it) } },
-                enabled = canGoBack,
+            // Compact borderless Back / Forward buttons (no Material3 48dp overlap)
+            Box(
                 modifier = Modifier
-                    .size(36.dp)
-                    .background(SurfaceContainerLow, RoundedCornerShape(8.dp))
-                    .border(1.dp, SurfaceContainerHigh, RoundedCornerShape(8.dp))
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = canGoBack) { webView?.let { customGoBack(it) } },
+                contentAlignment = Alignment.Center
             ) {
                 Text(
-                    "<",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (canGoBack) OnSurface else Outline
+                    text = "‹",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (canGoBack) OnSurface else Outline.copy(alpha = 0.55f)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = canGoForward) { webView?.goForward() },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "›",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (canGoForward) OnSurface else Outline.copy(alpha = 0.55f)
                 )
             }
             Spacer(modifier = Modifier.width(4.dp))
-            IconButton(
-                onClick = { webView?.goForward() },
-                enabled = canGoForward,
-                modifier = Modifier
-                    .size(36.dp)
-                    .background(SurfaceContainerLow, RoundedCornerShape(8.dp))
-                    .border(1.dp, SurfaceContainerHigh, RoundedCornerShape(8.dp))
-            ) {
-                Text(
-                    ">",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (canGoForward) OnSurface else Outline
-                )
-            }
-            Spacer(modifier = Modifier.width(4.dp))
-            IconButton(
-                onClick = {
-                    if (isLoading) {
-                        webView?.stopLoading()
-                        isLoading = false
-                    } else {
-                        webView?.reload()
-                    }
-                },
-                modifier = Modifier
-                    .size(36.dp)
-                    .background(SurfaceContainerLow, RoundedCornerShape(8.dp))
-                    .border(1.dp, SurfaceContainerHigh, RoundedCornerShape(8.dp))
-            ) {
-                Text(
-                    text = if (isLoading) "✕" else "↻",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = OnSurface
-                )
-            }
-            OutlinedTextField(
-                value = urlInput,
-                onValueChange = {
-                    urlInput = it
-                    isUserEditing = true
-                },
+
+            // Unified pill address bar: Reload/Stop sits inside when browsing;
+            // Clear + Go appear inside when focused/editing so the URL gets full width.
+            Surface(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 4.dp)
-                    .onFocusChanged { isAddressBarFocused = it.isFocused },
-                shape = RoundedCornerShape(12.dp),
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = SurfaceContainerLow,
-                    unfocusedContainerColor = SurfaceContainerLow,
-                    focusedBorderColor = Primary,
-                    unfocusedBorderColor = SurfaceContainerHigh,
-                    focusedTextColor = OnSurface,
-                    unfocusedTextColor = OnSurface,
-                    cursorColor = Primary
-                ),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Go
-                ),
-                keyboardActions = KeyboardActions(
-                    onGo = { navigateToTarget() }
-                ),
-                trailingIcon = {
-                    if (urlInput.text.isNotEmpty()) {
-                        IconButton(onClick = {
-                            urlInput = TextFieldValue("")
-                            isUserEditing = true
-                        }) {
-                            Text("✕", color = Outline)
+                    .height(40.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = SurfaceContainerLow,
+                border = BorderStroke(
+                    1.dp,
+                    if (isAddressBarFocused) Primary else SurfaceContainerHigh
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 12.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (urlInput.text.isEmpty()) {
+                            Text(
+                                text = "Search or enter URL",
+                                fontSize = 13.sp,
+                                color = Outline,
+                                maxLines = 1
+                            )
+                        }
+                        BasicTextField(
+                            value = urlInput,
+                            onValueChange = {
+                                urlInput = it
+                                isUserEditing = true
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { state ->
+                                    val wasFocused = isAddressBarFocused
+                                    isAddressBarFocused = state.isFocused
+                                    if (state.isFocused && !wasFocused && urlInput.text.isNotEmpty()) {
+                                        urlInput = urlInput.copy(selection = TextRange(0, urlInput.text.length))
+                                    }
+                                },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = OnSurface,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = SolidColor(Primary),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Go
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onGo = {
+                                    focusManager.clearFocus()
+                                    navigateToTarget()
+                                }
+                            )
+                        )
+                    }
+
+                    if (isAddressBarFocused) {
+                        if (urlInput.text.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        urlInput = TextFieldValue("")
+                                        isUserEditing = true
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("✕", fontSize = 13.sp, color = Outline)
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Surface(
+                            onClick = {
+                                focusManager.clearFocus()
+                                navigateToTarget()
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = Primary,
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Go",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = OnPrimary
+                                )
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    if (isLoading) {
+                                        webView?.stopLoading()
+                                        isLoading = false
+                                    } else {
+                                        webView?.reload()
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (isLoading) "✕" else "↻",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = OnSurfaceVariant
+                            )
                         }
                     }
                 }
-            )
-            Button(
-                onClick = { navigateToTarget() },
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Primary,
-                    contentColor = OnPrimary
-                ),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-            ) {
-                Text("Go", fontWeight = FontWeight.Bold)
             }
         }
 

@@ -1,6 +1,7 @@
 package com.example.basicbrowser.variation.engine
 
 import android.util.Log
+import com.example.basicbrowser.proxy.encoding.ContentEncodingCodec
 import com.example.basicbrowser.proxy.intercept.HttpRequestData
 import com.example.basicbrowser.repeater.engine.RepeaterEngine
 import com.example.basicbrowser.variation.model.AttackType
@@ -10,6 +11,7 @@ import com.example.basicbrowser.variation.model.VariationConfig
 import com.example.basicbrowser.variation.model.VariationResult
 import com.example.basicbrowser.variation.model.VariationSubstitution
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -33,17 +35,22 @@ import javax.net.ssl.SSLSocketFactory
  * - Enforces inter-request delay.
  * - Does not follow redirects.
  */
-class VariationEngine {
+class VariationEngine(
+    private val connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+    private val readTimeoutMs: Int = READ_TIMEOUT_MS
+) {
 
     companion object {
         private const val TAG = "VariationEngine"
         const val CONNECT_TIMEOUT_MS = 10_000
         const val READ_TIMEOUT_MS = 30_000
         const val BUFFER_SIZE = 8192
+        const val MAX_BODY_PREVIEW_BYTES = 64 * 1024 // 64 KB per-result response preview limit
         const val MAX_STREAM_READ_BYTES = 50 * 1024 * 1024L // 50 MB safety ceiling for stream counting
         const val MAX_LINE_LENGTH = 16 * 1024 // 16 KB max HTTP line length
         const val MAX_HEADER_COUNT = 200 // Max header lines
         const val MAX_CAPTURED_HEADERS = 64
+        const val MAX_COOKIES = 32
         const val MAX_INTERIM_RESPONSES = 5
     }
 
@@ -107,14 +114,16 @@ class VariationEngine {
 
                 val genReq = generatedRequests[i]
                 val result = executeSingleRequest(
-                    index = i + 1,
+                    index = genReq.index,
                     payload = genReq.payloadSummary,
                     request = genReq.request,
                     target = target,
                     attackType = genReq.attackType,
                     positionPayloads = genReq.positionPayloads,
                     rawRequestText = genReq.rawRequestText,
-                    activeInsertionPoint = genReq.activeInsertionPoint
+                    activeInsertionPoint = genReq.activeInsertionPoint,
+                    payloadValues = genReq.payloadValues,
+                    isBaseline = genReq.isBaseline
                 )
 
                 completed++
@@ -155,8 +164,11 @@ class VariationEngine {
         attackType: AttackType = AttackType.SNIPER,
         positionPayloads: Map<String, String> = emptyMap(),
         rawRequestText: String? = null,
-        activeInsertionPoint: InsertionPoint? = null
+        activeInsertionPoint: InsertionPoint? = null,
+        payloadValues: List<String> = emptyList(),
+        isBaseline: Boolean = false
     ): VariationResult {
+        val nowMs = System.currentTimeMillis()
         if (isStopped.get()) {
             return VariationResult(
                 index = index,
@@ -168,7 +180,10 @@ class VariationEngine {
                 attackType = attackType,
                 positionPayloads = positionPayloads,
                 rawRequestText = rawRequestText,
-                activeInsertionPoint = activeInsertionPoint
+                activeInsertionPoint = activeInsertionPoint,
+                payloadValues = payloadValues,
+                timestampMs = nowMs,
+                isBaseline = isBaseline
             )
         }
 
@@ -188,7 +203,10 @@ class VariationEngine {
                 attackType = attackType,
                 positionPayloads = positionPayloads,
                 rawRequestText = rawRequestText,
-                activeInsertionPoint = activeInsertionPoint
+                activeInsertionPoint = activeInsertionPoint,
+                payloadValues = payloadValues,
+                timestampMs = nowMs,
+                isBaseline = isBaseline
             )
         }
 
@@ -206,7 +224,10 @@ class VariationEngine {
                     attackType = attackType,
                     positionPayloads = positionPayloads,
                     rawRequestText = rawRequestText,
-                    activeInsertionPoint = activeInsertionPoint
+                    activeInsertionPoint = activeInsertionPoint,
+                    payloadValues = payloadValues,
+                    timestampMs = nowMs,
+                    isBaseline = isBaseline
                 )
             }
         } catch (_: Throwable) {
@@ -226,8 +247,8 @@ class VariationEngine {
             rawSocket = baseSocket
             activeSocket = baseSocket
 
-            baseSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-            baseSocket.soTimeout = READ_TIMEOUT_MS
+            baseSocket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+            baseSocket.soTimeout = readTimeoutMs
 
             val transportSocket: Socket = if (isHttps) {
                 val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -296,7 +317,9 @@ class VariationEngine {
             // Read Status Line and Headers, skipping 1xx interim responses (e.g. 100 Continue)
             var statusLine: String
             var statusCode: Int?
+            var responseReceivedMs: Long
             val capturedHeaders = ArrayList<String>()
+            val cookies = ArrayList<String>()
             var locationHeader: String? = null
             var responseContentLength: Long = -1
             var isChunked = false
@@ -304,10 +327,12 @@ class VariationEngine {
 
             while (true) {
                 statusLine = readLine(socketIn) ?: throw IOException("Server closed connection prematurely.")
+                responseReceivedMs = (System.currentTimeMillis() - startTime).coerceAtLeast(0L)
                 val statusParts = statusLine.split(" ", limit = 3)
                 statusCode = if (statusParts.size >= 2) statusParts[1].toIntOrNull() else null
 
                 capturedHeaders.clear()
+                cookies.clear()
                 locationHeader = null
                 responseContentLength = -1
                 isChunked = false
@@ -323,6 +348,12 @@ class VariationEngine {
 
                     if (capturedHeaders.size < MAX_CAPTURED_HEADERS) {
                         capturedHeaders.add(headerLine)
+                    }
+                    if (cookies.size < MAX_COOKIES && headerLine.startsWith("Set-Cookie:", ignoreCase = true)) {
+                        val cookieToken = headerLine.substringAfter(":").substringBefore(";").trim()
+                        if (cookieToken.isNotEmpty()) {
+                            cookies.add(cookieToken)
+                        }
                     }
                     if (locationHeader == null && headerLine.startsWith("Location:", ignoreCase = true)) {
                         locationHeader = headerLine.substringAfter(":").trim()
@@ -345,20 +376,64 @@ class VariationEngine {
                 }
             }
 
-            // Stream and discard response body — strictly memory bounded
+            // Stream response body — measure up to 50 MB while capturing a bounded 64 KB preview
             var totalBodyBytesRead = 0L
             var bodyTruncated = false
+            var previewTruncated = false
+            var finalResponseBody: ByteArray? = null
+            var responseContentEncoding: String? = null
+            var isResponseBodyDecoded = false
+            var responseDecodingError: String? = null
+            var isResponseBinary = false
+            var responseBinarySummary = ""
+
             val hasBody = (responseContentLength > 0 || isChunked || responseContentLength == -1L) &&
                 statusCode != 204 && statusCode != 304 && !request.method.equals("HEAD", ignoreCase = true)
 
             if (hasBody) {
+                val previewStream = ByteArrayOutputStream()
                 val drainResult = drainAndCountBody(
                     inputStream = socketIn,
                     contentLength = responseContentLength,
-                    isChunked = isChunked
+                    isChunked = isChunked,
+                    captureStream = previewStream,
+                    maxCaptureBytes = MAX_BODY_PREVIEW_BYTES
                 )
                 totalBodyBytesRead = drainResult.bytesCounted
                 bodyTruncated = drainResult.isTruncated
+
+                val capturedPreview = previewStream.toByteArray()
+                val decodedInspection = if (capturedPreview.isNotEmpty()) {
+                    ContentEncodingCodec.decodeForInspection(
+                        encodedBytes = capturedPreview,
+                        headers = capturedHeaders,
+                        sourceTruncated = drainResult.bodyPreviewTruncated,
+                        maxDecodedSize = MAX_BODY_PREVIEW_BYTES.toLong()
+                    )
+                } else {
+                    null
+                }
+
+                if (decodedInspection != null && decodedInspection.isEncoded && decodedInspection.isDecoded) {
+                    finalResponseBody = decodedInspection.decodedBytes
+                    isResponseBodyDecoded = true
+                    responseContentEncoding = decodedInspection.encodingLabel
+                    previewTruncated = drainResult.bodyPreviewTruncated || decodedInspection.isTruncated
+                } else {
+                    finalResponseBody = if (capturedPreview.isNotEmpty()) capturedPreview else null
+                    isResponseBodyDecoded = false
+                    responseContentEncoding = decodedInspection?.encodingLabel
+                    responseDecodingError = decodedInspection?.error
+                    previewTruncated = drainResult.bodyPreviewTruncated || (decodedInspection?.isTruncated == true)
+                }
+
+                val nonEmptyBody = finalResponseBody
+                if (nonEmptyBody != null && nonEmptyBody.isNotEmpty()) {
+                    isResponseBinary = repeaterHelper.isBinaryPayload(nonEmptyBody, capturedHeaders)
+                    if (isResponseBinary) {
+                        responseBinarySummary = repeaterHelper.analyzeBinarySummary(nonEmptyBody, capturedHeaders)
+                    }
+                }
             }
 
             val elapsed = System.currentTimeMillis() - startTime
@@ -376,7 +451,20 @@ class VariationEngine {
                 activeInsertionPoint = activeInsertionPoint,
                 statusLine = statusLine,
                 location = locationHeader,
-                responseHeaders = capturedHeaders
+                responseHeaders = capturedHeaders,
+                payloadValues = payloadValues,
+                timestampMs = startTime,
+                responseReceivedMs = responseReceivedMs,
+                isTimeout = false,
+                cookies = cookies,
+                isBaseline = isBaseline,
+                responseBody = finalResponseBody,
+                isResponseBodyTruncated = previewTruncated,
+                responseContentEncoding = responseContentEncoding,
+                isResponseBodyDecoded = isResponseBodyDecoded,
+                responseDecodingError = responseDecodingError,
+                isResponseBinary = isResponseBinary,
+                responseBinarySummary = responseBinarySummary
             )
 
         } catch (e: Exception) {
@@ -392,7 +480,12 @@ class VariationEngine {
                 attackType = attackType,
                 positionPayloads = positionPayloads,
                 rawRequestText = rawRequestText,
-                activeInsertionPoint = activeInsertionPoint
+                activeInsertionPoint = activeInsertionPoint,
+                payloadValues = payloadValues,
+                timestampMs = startTime,
+                responseReceivedMs = 0L,
+                isTimeout = (e is SocketTimeoutException),
+                isBaseline = isBaseline
             )
         } finally {
             closeQuietly(sslSocket)
@@ -401,37 +494,42 @@ class VariationEngine {
         }
     }
 
-    data class DrainResult(val bytesCounted: Long, val isTruncated: Boolean)
+    data class DrainResult(
+        val bytesCounted: Long,
+        val isTruncated: Boolean,
+        val bodyPreviewTruncated: Boolean = false
+    )
+
+    private fun appendPreviewBytes(
+        captureStream: ByteArrayOutputStream?,
+        buffer: ByteArray,
+        read: Int,
+        maxCaptureBytes: Int
+    ) {
+        if (captureStream == null || read <= 0) return
+        val remainingCap = maxCaptureBytes - captureStream.size()
+        if (remainingCap > 0) {
+            captureStream.write(buffer, 0, minOf(read, remainingCap))
+        }
+    }
 
     /**
-     * Drains the response body in reusable 8KB buffers, counting total bytes,
-     * without retaining any body bytes in heap memory.
+     * Drains the response body in reusable 8KB buffers, counting total bytes up to 50 MB
+     * while capturing at most [maxCaptureBytes] into [captureStream].
      */
     private fun drainAndCountBody(
         inputStream: InputStream,
         contentLength: Long,
-        isChunked: Boolean
+        isChunked: Boolean,
+        captureStream: ByteArrayOutputStream? = null,
+        maxCaptureBytes: Int = MAX_BODY_PREVIEW_BYTES
     ): DrainResult {
         var bytesCounted = 0L
         var isTruncated = false
         val buffer = ByteArray(BUFFER_SIZE)
 
-        if (contentLength > 0) {
-            var remaining = contentLength
-            while (remaining > 0 && bytesCounted < MAX_STREAM_READ_BYTES) {
-                if (isStopped.get()) break
-                val maxAllowed = MAX_STREAM_READ_BYTES - bytesCounted
-                val toRead = minOf(buffer.size.toLong(), minOf(remaining, maxAllowed)).toInt()
-                val read = inputStream.read(buffer, 0, toRead)
-                if (read == -1) break
-                bytesCounted += read
-                remaining -= read
-            }
-            if (remaining > 0 && bytesCounted >= MAX_STREAM_READ_BYTES) {
-                isTruncated = true
-            }
-        } else if (isChunked) {
-            // Read chunked frames and discard
+        // RFC 9112 §6.3: Transfer-Encoding: chunked takes precedence over Content-Length
+        if (isChunked) {
             while (bytesCounted < MAX_STREAM_READ_BYTES) {
                 if (isStopped.get()) break
                 val chunkSizeLine = readLine(inputStream) ?: break
@@ -448,12 +546,28 @@ class VariationEngine {
                     val toRead = minOf(buffer.size.toLong(), minOf(chunkRemaining, maxAllowed)).toInt()
                     val read = inputStream.read(buffer, 0, toRead)
                     if (read == -1) break
+                    appendPreviewBytes(captureStream, buffer, read, maxCaptureBytes)
                     bytesCounted += read
                     chunkRemaining -= read
                 }
                 readLine(inputStream) // chunk trailing CRLF
             }
             if (bytesCounted >= MAX_STREAM_READ_BYTES) {
+                isTruncated = true
+            }
+        } else if (contentLength > 0) {
+            var remaining = contentLength
+            while (remaining > 0 && bytesCounted < MAX_STREAM_READ_BYTES) {
+                if (isStopped.get()) break
+                val maxAllowed = MAX_STREAM_READ_BYTES - bytesCounted
+                val toRead = minOf(buffer.size.toLong(), minOf(remaining, maxAllowed)).toInt()
+                val read = inputStream.read(buffer, 0, toRead)
+                if (read == -1) break
+                appendPreviewBytes(captureStream, buffer, read, maxCaptureBytes)
+                bytesCounted += read
+                remaining -= read
+            }
+            if (remaining > 0 && bytesCounted >= MAX_STREAM_READ_BYTES) {
                 isTruncated = true
             }
         } else {
@@ -463,13 +577,15 @@ class VariationEngine {
                 val maxAllowed = minOf(buffer.size.toLong(), MAX_STREAM_READ_BYTES - bytesCounted).toInt()
                 val read = inputStream.read(buffer, 0, maxAllowed)
                 if (read == -1) break
+                appendPreviewBytes(captureStream, buffer, read, maxCaptureBytes)
                 bytesCounted += read
             }
             if (bytesCounted >= MAX_STREAM_READ_BYTES) {
                 isTruncated = true
             }
         }
-        return DrainResult(bytesCounted, isTruncated)
+        val bodyPreviewTruncated = captureStream != null && bytesCounted > maxCaptureBytes.toLong()
+        return DrainResult(bytesCounted, isTruncated, bodyPreviewTruncated)
     }
 
     fun pause() {

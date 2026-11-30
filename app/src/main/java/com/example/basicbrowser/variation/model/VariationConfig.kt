@@ -39,7 +39,8 @@ data class VariationConfig(
     val rawTemplate: String? = null,
     val batteringRamPayloads: List<String> = emptyList(),
     val pitchforkPayloads: Map<String, List<String>> = emptyMap(),
-    val userConfirmedExceedsThreshold: Boolean = false
+    val userConfirmedExceedsThreshold: Boolean = false,
+    val includeBaselineRequest: Boolean = false
 ) {
     companion object {
         const val DEFAULT_DELAY_MS = 200L
@@ -242,6 +243,8 @@ data class VariationConfig(
             }
         }
 
+        val totalPlannedCount = plannedCount + if (includeBaselineRequest) 1 else 0
+
         if (!userConfirmedExceedsThreshold && maxRequestsOverride == null) {
             require(plannedCount <= HARD_CAP_MAX_REQUESTS) {
                 "Calculated request count ($plannedCount) exceeds maximum safety limit of $HARD_CAP_MAX_REQUESTS."
@@ -259,7 +262,7 @@ data class VariationConfig(
             host = host,
             port = port,
             path = path,
-            plannedRequestCount = plannedCount,
+            plannedRequestCount = totalPlannedCount,
             delayMs = delayMs,
             attackType = attackType,
             exceedsThreshold = exceedsThreshold

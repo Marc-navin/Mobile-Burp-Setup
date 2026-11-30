@@ -253,14 +253,28 @@ object IntruderRequestGenerator {
                 } else {
                     minOf(payloads.size, HARD_CAP_MAX_REQUESTS)
                 }
-                return (0 until total).map { i ->
+                val attackRequests = (0 until total).map { i ->
                     val payload = payloads[i]
                     GeneratedVariationRequest(
                         index = i + 1,
                         request = config.baseRequest,
                         payloadSummary = payload,
-                        attackType = config.attackType
+                        attackType = config.attackType,
+                        payloadValues = listOf(payload)
                     )
+                }
+                return if (config.includeBaselineRequest) {
+                    listOf(
+                        buildBaselineRequest(
+                            baseRequest = config.baseRequest,
+                            rawTemplate = config.rawTemplate,
+                            insertionPoints = emptyList(),
+                            attackType = config.attackType,
+                            targetDefaults = targetDefaults
+                        )
+                    ) + attackRequests
+                } else {
+                    attackRequests
                 }
             }
             throw IllegalArgumentException("No insertion points marked (§...§). Please add markers in the URL, headers, or body.")
@@ -297,11 +311,58 @@ object IntruderRequestGenerator {
             AttackType.CLUSTER_BOMB -> generateClusterBombRequests(config.baseRequest, insertionPoints, multiSets, config.rawTemplate, targetDefaults)
         }
 
-        return if (config.maxRequestsOverride != null && config.maxRequestsOverride < generated.size) {
+        val cappedGenerated = if (config.maxRequestsOverride != null && config.maxRequestsOverride < generated.size) {
             generated.take(config.maxRequestsOverride)
         } else {
             generated
         }
+
+        return if (config.includeBaselineRequest) {
+            val baseline = buildBaselineRequest(
+                baseRequest = config.baseRequest,
+                rawTemplate = config.rawTemplate,
+                insertionPoints = insertionPoints,
+                attackType = config.attackType,
+                targetDefaults = targetDefaults
+            )
+            listOf(baseline) + cappedGenerated
+        } else {
+            cappedGenerated
+        }
+    }
+
+    private fun buildBaselineRequest(
+        baseRequest: HttpRequestData,
+        rawTemplate: String?,
+        insertionPoints: List<InsertionPoint>,
+        attackType: AttackType,
+        targetDefaults: TargetDefaults
+    ): GeneratedVariationRequest {
+        val baselineValues = insertionPoints.map { it.baselineValue }
+        val (baselineHttpRequest, baselineRawText) = if (insertionPoints.isNotEmpty()) {
+            resolveSubstitutedRequest(
+                baseRequest = baseRequest,
+                rawTemplate = rawTemplate,
+                values = baselineValues,
+                targetDefaults = targetDefaults
+            )
+        } else {
+            val raw = rawTemplate ?: RawHttpConverter.serializeToRawHttp(baseRequest)
+            baseRequest to raw
+        }
+        val posMap = insertionPoints.associate { ip ->
+            ip.description to "${ip.baselineValue} (baseline)"
+        }
+        return GeneratedVariationRequest(
+            index = 0,
+            request = baselineHttpRequest,
+            payloadSummary = "(baseline)",
+            attackType = attackType,
+            positionPayloads = posMap,
+            rawRequestText = baselineRawText,
+            payloadValues = emptyList(),
+            isBaseline = true
+        )
     }
 
     private fun resolveSubstitutedRequest(
@@ -369,6 +430,10 @@ object IntruderRequestGenerator {
                     val v = if (ip.index == activeIp.index) payload else "${ip.baselineValue} (baseline)"
                     ip.description to v
                 }
+                // For multi-position Sniper, inactive slots hold "" so it's clear which position was fuzzed
+                val orderedPayloadValues = insertionPoints.map { ip ->
+                    if (ip.index == activeIp.index) payload else ""
+                }
 
                 requests.add(
                     GeneratedVariationRequest(
@@ -378,7 +443,8 @@ object IntruderRequestGenerator {
                         attackType = AttackType.SNIPER,
                         activeInsertionPoint = activeIp,
                         positionPayloads = posMap,
-                        rawRequestText = rawReq
+                        rawRequestText = rawReq,
+                        payloadValues = orderedPayloadValues
                     )
                 )
             }
@@ -427,7 +493,8 @@ object IntruderRequestGenerator {
                     payloadSummary = summary,
                     attackType = AttackType.BATTERING_RAM,
                     positionPayloads = posMap,
-                    rawRequestText = rawReq
+                    rawRequestText = rawReq,
+                    payloadValues = values
                 )
             )
         }
@@ -487,7 +554,8 @@ object IntruderRequestGenerator {
                     payloadSummary = summary,
                     attackType = AttackType.PITCHFORK,
                     positionPayloads = posMap,
-                    rawRequestText = rawReq
+                    rawRequestText = rawReq,
+                    payloadValues = values
                 )
             )
         }
@@ -545,7 +613,8 @@ object IntruderRequestGenerator {
                     payloadSummary = summary,
                     attackType = AttackType.CLUSTER_BOMB,
                     positionPayloads = posMap,
-                    rawRequestText = rawReq
+                    rawRequestText = rawReq,
+                    payloadValues = tuple
                 )
             )
         }

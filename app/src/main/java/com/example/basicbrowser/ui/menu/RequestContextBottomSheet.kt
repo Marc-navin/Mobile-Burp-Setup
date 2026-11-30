@@ -72,6 +72,7 @@ fun RequestContextBottomSheet(
     responseHeaders: List<String> = emptyList(),
     responseBody: ByteArray? = null,
     isIntercept: Boolean,
+    isInterceptResponse: Boolean = false,
     onDismiss: () -> Unit,
     onNavigateToBrowser: (String) -> Unit = {},
     onNavigateToRepeater: () -> Unit = {},
@@ -292,39 +293,92 @@ fun RequestContextBottomSheet(
 
             // --- Section 1: Intercept Actions (Only in Intercept Mode) ---
             if (isIntercept) {
-                ContextMenuItem(
-                    iconRes = R.drawable.ic_action_forward,
-                    title = "Forward",
-                    subtitle = "Forward this paused request upstream",
-                    textColor = Color(0xFF4ADE80),
-                    onClick = {
-                        val pending = InterceptManager.getInstance().getPausedRequest(id)
-                        if (pending != null && !pending.future.isDone) {
-                            InterceptManager.getInstance().forward(id)
-                            Toast.makeText(context, "Request forwarded", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(context, "Request is no longer pending", Toast.LENGTH_SHORT).show()
+                if (isInterceptResponse) {
+                    ContextMenuItem(
+                        iconRes = R.drawable.ic_action_forward,
+                        title = "Forward Response",
+                        subtitle = "Deliver this paused response to the browser",
+                        textColor = Color(0xFF4ADE80),
+                        onClick = {
+                            val pending = InterceptManager.getInstance().getPausedResponse(id)
+                            if (pending != null && !pending.future.isDone) {
+                                InterceptManager.getInstance().forwardResponse(id)
+                                Toast.makeText(context, "Response forwarded", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Response is no longer pending", Toast.LENGTH_SHORT).show()
+                            }
+                            onDismiss()
                         }
-                        onDismiss()
-                    }
-                )
+                    )
 
-                ContextMenuItem(
-                    iconRes = R.drawable.ic_action_trash,
-                    title = "Drop",
-                    subtitle = "Drop this paused request",
-                    textColor = Color(0xFFF87171),
-                    onClick = {
-                        val pending = InterceptManager.getInstance().getPausedRequest(id)
-                        if (pending != null && !pending.future.isDone) {
-                            InterceptManager.getInstance().drop(id)
-                            Toast.makeText(context, "Request dropped", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(context, "Request is no longer pending", Toast.LENGTH_SHORT).show()
+                    ContextMenuItem(
+                        iconRes = R.drawable.ic_action_trash,
+                        title = "Drop Response",
+                        subtitle = "Drop this paused response",
+                        textColor = Color(0xFFF87171),
+                        onClick = {
+                            val pending = InterceptManager.getInstance().getPausedResponse(id)
+                            if (pending != null && !pending.future.isDone) {
+                                InterceptManager.getInstance().dropResponse(id)
+                                Toast.makeText(context, "Response dropped", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Response is no longer pending", Toast.LENGTH_SHORT).show()
+                            }
+                            onDismiss()
                         }
-                        onDismiss()
-                    }
-                )
+                    )
+                } else {
+                    ContextMenuItem(
+                        iconRes = R.drawable.ic_action_forward,
+                        title = "Forward",
+                        subtitle = "Forward this paused request upstream",
+                        textColor = Color(0xFF4ADE80),
+                        onClick = {
+                            val pending = InterceptManager.getInstance().getPausedRequest(id)
+                            if (pending != null && !pending.future.isDone) {
+                                InterceptManager.getInstance().forward(id)
+                                Toast.makeText(context, "Request forwarded", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Request is no longer pending", Toast.LENGTH_SHORT).show()
+                            }
+                            onDismiss()
+                        }
+                    )
+
+                    ContextMenuItem(
+                        iconRes = R.drawable.ic_nav_intercept,
+                        title = "Forward & Intercept Response",
+                        subtitle = "Forward request and pause its upstream response",
+                        textColor = Color(0xFFC4B5FD),
+                        onClick = {
+                            val pending = InterceptManager.getInstance().getPausedRequest(id)
+                            if (pending != null && !pending.future.isDone) {
+                                InterceptManager.getInstance().forward(id, interceptResponse = true)
+                                Toast.makeText(context, "Forwarded — response will be intercepted", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Request is no longer pending", Toast.LENGTH_SHORT).show()
+                            }
+                            onDismiss()
+                        }
+                    )
+
+                    ContextMenuItem(
+                        iconRes = R.drawable.ic_action_trash,
+                        title = "Drop",
+                        subtitle = "Drop this paused request",
+                        textColor = Color(0xFFF87171),
+                        onClick = {
+                            val pending = InterceptManager.getInstance().getPausedRequest(id)
+                            if (pending != null && !pending.future.isDone) {
+                                InterceptManager.getInstance().drop(id)
+                                Toast.makeText(context, "Request dropped", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Request is no longer pending", Toast.LENGTH_SHORT).show()
+                            }
+                            onDismiss()
+                        }
+                    )
+                }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color(0xFF374151))
             }

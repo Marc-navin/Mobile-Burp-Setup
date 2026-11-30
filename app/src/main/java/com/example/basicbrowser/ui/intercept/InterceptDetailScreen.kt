@@ -3,6 +3,7 @@ package com.example.basicbrowser.ui.intercept
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -16,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.basicbrowser.R
@@ -125,45 +127,53 @@ private fun InterceptRequestDetailContent(
     }
 
     var selectedTabIndex by remember { mutableIntStateOf(0) }
-    val tabs = listOf("REQUEST LINE & HEADERS", "BODY (${initialRawBody?.size ?: 0} B)")
+    val tabs = listOf("HEADERS", "BODY (${initialRawBody?.size ?: 0} B)")
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            color = Color(0xFF2563EB),
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
-                            Text(
-                                text = "REQ",
-                                color = Color.White,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = "Edit Request",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        if (requestItem != null) {
-                            Spacer(modifier = Modifier.width(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Surface(
-                                color = if (requestItem.isHttps) Color(0xFFE0E7FF) else Color(0xFFFEF9C3),
+                                color = Color(0xFF2563EB),
                                 shape = RoundedCornerShape(4.dp)
                             ) {
                                 Text(
-                                    text = if (requestItem.isHttps) "HTTPS" else "HTTP",
-                                    color = if (requestItem.isHttps) Color(0xFF3730A3) else Color(0xFF854D0E),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                    text = "REQ",
+                                    color = Color.White,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                 )
+                            }
+                            if (requestItem != null) {
+                                Surface(
+                                    color = if (requestItem.isHttps) Color(0xFF1E3A8A) else Color(0xFF713F12),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = if (requestItem.isHttps) "HTTPS" else "HTTP",
+                                        color = if (requestItem.isHttps) Color(0xFFBFDBFE) else Color(0xFFFEF08A),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -181,9 +191,10 @@ private fun InterceptRequestDetailContent(
                             containerColor = MaterialTheme.colorScheme.errorContainer,
                             contentColor = MaterialTheme.colorScheme.onErrorContainer
                         ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
                     ) {
-                        Text("Drop", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Drop", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Button(
@@ -222,15 +233,17 @@ private fun InterceptRequestDetailContent(
                         },
                         enabled = isStillPending,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF16A34A),
+                            containerColor = if (interceptResponse) Color(0xFF7C3AED) else Color(0xFF16A34A),
                             contentColor = Color.White
                         ),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
                     ) {
                         Text(
-                            text = if (interceptResponse) "Forward & Intercept Res" else "Forward",
+                            text = if (interceptResponse) "Fwd + Res" else "Forward",
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
                     }
                     Spacer(modifier = Modifier.width(8.dp))
@@ -261,33 +274,34 @@ private fun InterceptRequestDetailContent(
 
             // Do Intercept Response toggle bar
             Surface(
-                color = if (interceptResponse) Color(0xFFEDE9FE) else MaterialTheme.colorScheme.surfaceVariant,
+                color = if (interceptResponse) Color(0xFF7C3AED).copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant,
                 border = BorderStroke(1.dp, if (interceptResponse) Color(0xFF7C3AED) else Color.Transparent),
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clickable(enabled = isStillPending) { interceptResponse = !interceptResponse }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(
                         checked = interceptResponse,
-                        onCheckedChange = { interceptResponse = it },
-                        modifier = Modifier.size(24.dp)
+                        onCheckedChange = { if (isStillPending) interceptResponse = it },
+                        modifier = Modifier.size(22.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column {
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = "Intercept response to this request",
-                            fontSize = 12.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (interceptResponse) Color(0xFF6D28D9) else MaterialTheme.colorScheme.onSurface
+                            color = if (interceptResponse) Color(0xFFC4B5FD) else MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Pause the upstream response in Intercept queue for inspection/editing",
-                            fontSize = 10.sp,
+                            text = "Pause upstream response in Intercept queue for inspection/editing",
+                            fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -330,21 +344,21 @@ private fun InterceptRequestDetailContent(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             OutlinedTextField(
                                 value = method,
                                 onValueChange = { method = it },
                                 label = { Text("Method") },
                                 singleLine = true,
-                                modifier = Modifier.width(100.dp)
+                                modifier = Modifier.weight(0.45f)
                             )
                             OutlinedTextField(
                                 value = httpVersion,
                                 onValueChange = { httpVersion = it },
                                 label = { Text("Version") },
                                 singleLine = true,
-                                modifier = Modifier.width(100.dp)
+                                modifier = Modifier.weight(0.55f)
                             )
                         }
 
@@ -582,44 +596,52 @@ private fun InterceptResponseDetailContent(
     }
 
     var selectedTabIndex by remember { mutableIntStateOf(0) }
-    val tabs = listOf("STATUS LINE & HEADERS", "BODY (${initialRawBody?.size ?: 0} B)")
+    val tabs = listOf("HEADERS", "BODY (${initialRawBody?.size ?: 0} B)")
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            color = Color(0xFF7C3AED),
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
-                            Text(
-                                text = "RES",
-                                color = Color.White,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = "Edit Response",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            color = if (responseItem.isHttps) Color(0xFFE0E7FF) else Color(0xFFFEF9C3),
-                            shape = RoundedCornerShape(4.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                text = if (responseItem.isHttps) "HTTPS" else "HTTP",
-                                color = if (responseItem.isHttps) Color(0xFF3730A3) else Color(0xFF854D0E),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                            )
+                            Surface(
+                                color = Color(0xFF7C3AED),
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = "RES",
+                                    color = Color.White,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                            Surface(
+                                color = if (responseItem.isHttps) Color(0xFF1E3A8A) else Color(0xFF713F12),
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = if (responseItem.isHttps) "HTTPS" else "HTTP",
+                                    color = if (responseItem.isHttps) Color(0xFFBFDBFE) else Color(0xFFFEF08A),
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
                         }
                     }
                 },
@@ -635,9 +657,10 @@ private fun InterceptResponseDetailContent(
                             containerColor = MaterialTheme.colorScheme.errorContainer,
                             contentColor = MaterialTheme.colorScheme.onErrorContainer
                         ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
                     ) {
-                        Text("Drop", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Drop", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Button(
@@ -671,9 +694,10 @@ private fun InterceptResponseDetailContent(
                             containerColor = Color(0xFF16A34A),
                             contentColor = Color.White
                         ),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
                     ) {
-                        Text("Forward", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Forward", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                 }

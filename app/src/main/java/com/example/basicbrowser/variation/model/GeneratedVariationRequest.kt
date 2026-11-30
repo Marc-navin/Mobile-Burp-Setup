@@ -12,6 +12,8 @@ import com.example.basicbrowser.proxy.intercept.HttpRequestData
  * @param activeInsertionPoint For Sniper mode: the specific insertion point being tested.
  * @param positionPayloads Mapping of position description/identifier to the exact payload used in this request.
  * @param rawRequestText The exact raw wire-format HTTP request string for inspection.
+ * @param payloadValues Ordered payload values injected at each insertion point (`Payload 1`, `Payload 2`, ...).
+ * @param isBaseline True only for the optional `Request 0` baseline request.
  */
 data class GeneratedVariationRequest(
     val index: Int,
@@ -20,5 +22,7 @@ data class GeneratedVariationRequest(
     val attackType: AttackType,
     val activeInsertionPoint: InsertionPoint? = null,
     val positionPayloads: Map<String, String> = emptyMap(),
-    val rawRequestText: String? = null
+    val rawRequestText: String? = null,
+    val payloadValues: List<String> = emptyList(),
+    val isBaseline: Boolean = false
 )
