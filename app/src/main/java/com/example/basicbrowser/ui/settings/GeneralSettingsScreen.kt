@@ -176,7 +176,7 @@ fun GeneralSettingsScreen(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     DetailRow(label = "Application Name", value = "ABS")
-                    DetailRow(label = "Full Name", value = "Advanced BasicBrowser Security")
+                    DetailRow(label = "Full Name", value = "Android Burp Setup v1.2")
                     DetailRow(label = "Package Name", value = "com.example.basicbrowser")
                     DetailRow(label = "Version", value = "1.0 (Build 1)")
                     DetailRow(label = "Target SDK", value = "Android 15 / 16 (API 36)")

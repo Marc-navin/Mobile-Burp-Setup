@@ -121,11 +121,18 @@ class MainActivity : ComponentActivity() {
     private val proxyServer = ProxyServer.getInstance()
 
     private val externalUrl = mutableStateOf<String?>(null)
+    private val openUpdatesSignal = mutableStateOf(0)
     private val isProxyReady = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         intent?.dataString?.let { externalUrl.value = it }
+        if (intent?.getBooleanExtra("open_updates", false) == true) {
+            openUpdatesSignal.value += 1
+            intent?.removeExtra("open_updates")
+        }
+        com.example.basicbrowser.updater.GitHubUpdateManager.getInstance(this)
+            .checkInBackgroundIfDue()
 
         // Stage 6.2 Optimization: Decoupled Startup & Asynchronous CA Initialization.
         // The local proxy server and WebView proxy configuration do not require CA
@@ -166,6 +173,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     AppScreen(
                         externalUrl = externalUrl.value,
+                        openUpdatesSignal = openUpdatesSignal.value,
                         isProxyReady = isProxyReady.value
                     )
                 }
@@ -177,6 +185,10 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.dataString?.let { externalUrl.value = it }
+        if (intent.getBooleanExtra("open_updates", false)) {
+            openUpdatesSignal.value += 1
+            intent.removeExtra("open_updates")
+        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -261,6 +273,7 @@ private fun isSettingsActive(current: Screen, previous: Screen?): Boolean {
 @Composable
 fun AppScreen(
     externalUrl: String? = null,
+    openUpdatesSignal: Int = 0,
     isProxyReady: Boolean = true
 ) {
     var currentScreen by remember { mutableStateOf<Screen>(Screen.Browser) }
@@ -277,6 +290,11 @@ fun AppScreen(
         if (!externalUrl.isNullOrBlank()) {
             targetBrowserUrl = externalUrl
             currentScreen = Screen.Browser
+        }
+    }
+    LaunchedEffect(openUpdatesSignal) {
+        if (openUpdatesSignal > 0) {
+            currentScreen = Screen.Settings
         }
     }
 
